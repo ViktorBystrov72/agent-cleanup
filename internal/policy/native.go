@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/ViktorBystrov72/agent-cleanup/rattle"
@@ -97,6 +98,49 @@ const nativeProfile = `(version 1)
 // Verify runs a caller-authenticated helper in isolation. A match only
 // establishes parity with Decide and never authorizes cleanup by itself.
 func Verify(ctx context.Context, data []byte) error {
+	return verifyIn(ctx, data, "/private/tmp")
+}
+
+// VerifyForInstall lets the installer reclaim the temporary executable
+// even if the CLI is forcibly stopped. Collection never uses this setting.
+func VerifyForInstall(ctx context.Context, data []byte) error {
+	root, ok := os.LookupEnv("AGENT_CLEANUP_RATTLE_WORK")
+	if !ok {
+		return Verify(ctx, data)
+	}
+	if !privateWorkspace(root) {
+		return errors.New("invalid Rattle installer workspace")
+	}
+	return verifyIn(ctx, data, root)
+}
+
+func privateWorkspace(root string) bool {
+	if !filepath.IsAbs(root) || filepath.Clean(root) != root || !strings.HasPrefix(filepath.Base(root), "rattle-") {
+		return false
+	}
+	uid := uint32(os.Geteuid())
+	for path := root; ; path = filepath.Dir(path) {
+		st, err := os.Lstat(path)
+		if err != nil || !st.IsDir() {
+			return false
+		}
+		owner := st.Sys().(*syscall.Stat_t).Uid
+		if path == root && (owner != uid || st.Mode().Perm() != 0700) {
+			return false
+		}
+		if owner != uid && owner != 0 {
+			return false
+		}
+		if st.Mode().Perm()&0022 != 0 && !(owner == 0 && st.Mode()&os.ModeSticky != 0) {
+			return false
+		}
+		if path == "/" {
+			return true
+		}
+	}
+}
+
+func verifyIn(ctx context.Context, data []byte, root string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -107,7 +151,7 @@ func Verify(ctx context.Context, data []byte) error {
 		return errors.New("native policy requires unprivileged macOS arm64")
 	}
 
-	dir, err := os.MkdirTemp("/private/tmp", "policy-")
+	dir, err := os.MkdirTemp(root, "policy-")
 	if err != nil {
 		return err
 	}
