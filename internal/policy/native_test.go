@@ -106,6 +106,38 @@ func TestVerifyRejectsInvalidInput(t *testing.T) {
 	}
 }
 
+func TestInstallerWorkspace(t *testing.T) {
+	parent, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.MkdirTemp(parent, "rattle-")
+	if err != nil || !privateWorkspace(root) {
+		t.Fatalf("private workspace rejected: %v", err)
+	}
+	link := filepath.Join(parent, "rattle-link")
+	if err := os.Symlink(root, link); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"", "rattle-relative", parent, root + "/.", link, root + "-missing"} {
+		t.Setenv("AGENT_CLEANUP_RATTLE_WORK", path)
+		if err := VerifyForInstall(t.Context(), nil); err == nil || !strings.Contains(err.Error(), "workspace") {
+			t.Errorf("accepted unsafe workspace %q", path)
+		}
+	}
+	for _, path := range []string{root, parent} {
+		if err := os.Chmod(path, 0770); err != nil {
+			t.Fatal(err)
+		}
+		if privateWorkspace(root) {
+			t.Error("accepted a writable workspace component")
+		}
+		if err := os.Chmod(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestVerifyNativeTimeout(t *testing.T) {
 	if runtime.GOOS != "darwin" || runtime.GOARCH != "arm64" || os.Geteuid() == 0 {
 		t.Skip("native verification requires unprivileged macOS arm64")
@@ -146,6 +178,7 @@ int main(void) {
 		}
 		return data
 	}
+	t.Setenv("AGENT_CLEANUP_RATTLE_WORK", "ignored-by-collection")
 	if err := Verify(t.Context(), build("0")); err != nil {
 		t.Fatalf("valid helper: %v", err)
 	}
@@ -161,6 +194,42 @@ int main(void) {
 	// Distinguish the caller's deadline from Verify's five-second fallback.
 	if elapsed := time.Since(start); elapsed >= 4*time.Second {
 		t.Fatalf("caller deadline ignored: verification took %v", elapsed)
+	}
+
+	parent, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	work, err := os.MkdirTemp(parent, "rattle-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AGENT_CLEANUP_RATTLE_WORK", work)
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	done := make(chan error, 1)
+	go func() { done <- VerifyForInstall(ctx, hanging) }()
+	deadline := time.Now().Add(4 * time.Second)
+	for {
+		copies, err := filepath.Glob(filepath.Join(work, "policy-*", "vectors"))
+		if err != nil || time.Now().After(deadline) {
+			t.Fatalf("installer did not create a private copy: %v", err)
+		}
+		if len(copies) == 1 {
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("verification ended before interruption: %v", err)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	stop()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("unexpected interruption result: %v", err)
+	}
+	if files, err := os.ReadDir(work); err != nil || len(files) != 0 {
+		t.Fatalf("verification left temporary files: %v %v", files, err)
 	}
 }
 
