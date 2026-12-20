@@ -30,9 +30,10 @@ import (
 const help = `agent-cleanup — track disposable resources and verify ownership before deletion
 
   init | doctor | status | audit
-  check-rattle                     check the optional native policy
+  check-rattle [--sha256 HEX]      check the optional policy or require a matching active image
   rattle-source                    print the Rattle verification program
-  enable-rattle ABSOLUTE_PATH      verify and activate a trusted local build
+  enable-rattle ABSOLUTE_PATH [--sha256 HEX]
+                                   verify and activate a trusted local build
   start SESSION | renew SESSION | finish [--failed] SESSION | complete TASK
   register --task TASK --session SESSION --kind KIND --path PATH [options]
   run TASK -- COMMAND [ARGS...]     create a registered per-command temp directory
@@ -284,14 +285,8 @@ func execute(ctx context.Context, c config, args []string) error {
 	return withStore(c, func(s *registry.Store) error {
 		now := time.Now().UTC()
 		switch op {
-		case "enable-rattle":
-			if len(a) == 1 {
-				return activate(ctx, c, s, a[0], policy.Verify)
-			}
-		case "check-rattle":
-			if len(a) == 0 {
-				return rattleStatus(ctx, c, s)
-			}
+		case "enable-rattle", "check-rattle":
+			return rattleCommand(ctx, c, s, op, a, policy.VerifyForInstall, os.Stdout)
 		case "register":
 			return register(c, s, a, now)
 		case "hook":
