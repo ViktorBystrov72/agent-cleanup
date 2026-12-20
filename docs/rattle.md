@@ -60,83 +60,121 @@ no safety guarantees for unproved builds.
 
 ## Enable native verification on Apple silicon
 
-Use a native arm64 shell on macOS 26 or later, as an unprivileged user.
-Install Apple Command Line Tools (including the macOS SDK and linker),
-Go 1.25 or newer with cgo, Make, Python 3.9 or newer and GitHub CLI.
-Ensure `gh api` can read public releases on github.com. The build also
-requires Bash and `/usr/bin/sandbox-exec`. Rosetta and CI are unsupported.
+Use a regular user account and a native arm64 shell on macOS 26 or later.
+Install Apple Command Line Tools or Xcode, Go 1.25+ with cgo, Make and
+Python 3.9+. The build uses `/usr/bin/python3` and `/usr/bin/sandbox-exec`.
+Bootstrap rejects Rosetta, root and CI environments.
 
-Install the current CLI before activation, including any copy used by
-scheduled jobs. Older versions cannot enforce the check. From the repository
-root, initialize a new installation once, then build and enable the helper.
-Existing users can skip the first command.
+Update the installed CLI, including any copy used by scheduled jobs.
+An older CLI may not enforce the policy. Run `agent-cleanup init` once
+for a new profile. Run the commands below from a reviewed checkout of
+agent-cleanup.
+
+### Build from pinned sources
+
+Install [rustup](https://rustup.rs/) and allow at least 2 GiB of free
+space for the temporary build.
 
 ```sh
-go run ./cmd/agent-cleanup init
+rustup toolchain install nightly-2026-08-15 --profile minimal
 make bootstrap-rattle
 agent-cleanup check-rattle
 ```
 
-Only the bootstrap target downloads the Rattle toolchain. Plain `make` shows
-help. Ordinary CLI commands and tests do not fetch or install Rattle.
-The [bootstrap script](../scripts/bootstrap-rattle.py) checks each asset ID
-and SHA-256 against GitHub release metadata, then hashes the downloaded bytes.
+Only the explicit bootstrap target downloads Rattle tools. The
+[source loader](../scripts/silicon_source.py) fetches
+[Rattle Silicon at the pinned revision](https://github.com/ViktorBystrov72/rattle-silicon/tree/ff490236de7b377fc781a161ad1b3e541b5b4897)
+and checks the archive against SHA-256
+`3fa628271d08964a2332e555b9667638a86f2a7db51263fd484649f682d51213`.
+It validates the file list and extracts only the required build inputs
+and license notices. Rattle Silicon builds AnTT from the pinned Anthropic
+source archive, compiles the Rust driver with locked Cargo dependencies
+and uses Apple Clang for native code generation.
 
-| Third-party release | Asset ID | SHA-256 |
-| --- | --- | --- |
-| [Library and shims](https://github.com/saadfikri/rattle-mac/releases/tag/v0.1.0) | 908369458 | `577611fb4c12de2865c22f91e60828d121c9ac44f89f52c89c6c1d263b6fe026` |
-| [Native compiler](https://github.com/punnerud/rattle/releases/tag/rattle-native-aarch64-macos-2026-12-19) | 907826270 | `5da56f7c9996c94252cd9f5ccade00d9616ee70af63f1884f33bdabcf7bb8e5b` |
+The source build trusts your local toolchains and needs network access
+for missing dependencies. The installer removes its private build
+directory after success, handled failure or interruption. Shared Cargo,
+rustup and Go caches stay in place. Ordinary CLI commands and scheduled
+jobs never fetch a compiler.
 
-These checks establish artifact identity only. Review the
-[wrapper](../internal/policy/testdata/mac-wrapper.sh) before opting in.
-The script copies only the expected regular library and shim files into a
-private temporary directory. It runs no upstream installer. The wrapper
-uses an empty environment and a separate sandbox for each compiler stage,
-the Apple linker and the resulting program. The profile denies network
-access, limits writes to the build directory and allows reads of build
-inputs, system libraries and developer tools. There is no unsandboxed fallback.
-The port uses baseline code generation and unproved linking.
+### Reuse an existing build
 
-### What activation checks
+If you already built the pinned revision, point `RATTLE_SILICON` at its
+absolute checkout path. Keep the compiler, AnTT installation and sources
+together. With Go modules cached, this mode needs neither network access
+nor a Rust installation.
 
-The script writes the output of `go run ./cmd/agent-cleanup rattle-source`
-to a temporary `main.rt`. The first line identifies the protocol version
-and the SHA-256 of the original policy source. A stale version or digest
-fails verification even if all 3,232 decisions that follow match.
-It covers every whole GiB value from 0 through 100 and all 32 combinations
-of verified, finished, active, shared and protected. Free space is rounded
-down to whole GiB and capped at 100. This covers the full normalized domain.
-The separate 352-case parity test above also samples larger raw values.
+```sh
+export RATTLE_SILICON="/absolute/path/to/rattle-silicon"
+make bootstrap-rattle
+agent-cleanup check-rattle
+```
 
-After checking the wrapper output, the script passes only the absolute path
-of the temporary `vectors` executable to `go run ./cmd/agent-cleanup enable-rattle`.
-Go checks the native format and runs a private copy under sandbox restrictions.
-It compares every answer with Go before activating the verified bytes and
-their SHA-256 in SQLite. A failed check leaves the previous activation in
-place. The script removes the temporary compiler, archive and build files
-on success or failure.
+Use a trusted checkout that you own. The installer checks source hashes,
+paths and permissions. Rattle Silicon checks its own AnTT binary and
+grammar against its local manifest. You are responsible for verifying
+that the compiler binary came from those sources. A local check failure
+stops the installation. Unset `RATTLE_SILICON` to request a fresh build.
 
-Once enabled, verification must succeed before cleanup can remove resources.
-Missing or damaged state, execution failure or a disagreement blocks removal.
-Audit remains available. Matching decisions do not override other safety
-checks or constitute a formal proof.
+To run the separate 352-case comparison with that checkout, use
+
+```sh
+RATTLE_MAC_WRAPPER="$RATTLE_SILICON/scripts/mac-wrapper.sh" \
+  go test -count=1 -v -run '^TestDecide$/^Rattle$' ./internal/policy
+```
+
+Look for both `matched 352 Go decisions` and `PASS: TestDecide/Rattle`.
+A skipped subtest can still give the Go test command a zero exit status.
+
+### Activation and recovery
+
+[The installer](../scripts/silicon_bootstrap.py) builds a temporary Go CLI
+from this checkout. Its `rattle-source` command emits the unchanged policy
+and a test program. The compiler runs without network access and can write
+only in a private work directory. A separate sandbox runs the resulting
+arm64 program without network or file writes.
+
+The first output line contains the protocol version and SHA-256 of
+`policy.rt`. The next 3,232 lines cover every whole GiB value from 0
+through 100 and all 32 flag combinations. The CLI rounds free space down
+to whole GiB and caps it at 100. A stale header or any disagreement
+stops activation.
+
+The installer pins the candidate bytes with `enable-rattle ABSOLUTE_PATH
+--sha256 HEX`. Go verifies the same bytes in isolation and stores the
+image and its digest together in SQLite. The installer then calls
+`check-rattle --sha256 HEX` to confirm the active image. Success prints
+`Rattle enabled: 3232 decisions matched`. Without a digest, `check-rattle`
+also reports an unconfigured profile with a zero exit status.
+
+A failure before the database commit leaves an existing activation in place.
+If the first installation stops after creating the marker but before the
+commit, cleanup stays blocked. Run bootstrap again from trusted sources
+to complete activation. Keep the marker in place.
+If confirmation fails after the commit, the new image may already be active.
+Check the state with `agent-cleanup check-rattle` and rerun bootstrap from
+trusted sources if needed. To check a specific image, provide its 64-digit
+SHA-256 with `agent-cleanup check-rattle --sha256 HEX`.
 
 Keep the private `rattle.required` marker next to `config.json` and the
-registry together when backing up or restoring your profile. If just one
-is lost, the CLI refuses to delete resources. Losing both removes all
-evidence of activation. A fresh installation defaults to Go only.
-Rebuild with the same command after a policy change and verify the result
-with `agent-cleanup check-rattle`. If the configuration is unavailable,
-the audit command reports only default paths and marks the snapshot.
+registry together when backing up or restoring a profile. A missing marker
+or image, corrupt data, execution failure or disagreement blocks removal,
+including during emergency pressure. Losing both marker and registry
+removes all evidence of activation. A new profile defaults to Go only.
+Audit remains available. An unavailable configuration limits the snapshot
+to default paths.
 
-### Offline bootstrap tests
+Matching decisions never override resource-specific checks. These tests
+provide evidence for the covered inputs. The experimental compiler does
+not verify formal proofs.
+
+### Offline installer tests
 
 ```sh
 python3 -B scripts/test_bootstrap.py
+python3 -B scripts/test_silicon_source.py
 ```
 
-These tests use fixture releases, a stand-in wrapper and simulated CLI calls.
-They exercise the bootstrap protocol without downloading or activating a helper.
-The separate Go parity test accepts an absolute `RATTLE_MAC_WRAPPER` path
-to a trusted wrapper with a prepared toolchain. Leave it unset to skip that
-optional test. Bootstrap always uses the checked-in wrapper.
+The tests use synthetic profiles and archives. They cover bad inputs,
+failed builds, timeouts, interrupted processes and activation errors
+without downloading a compiler or touching an active profile.
