@@ -2,6 +2,7 @@ package registry
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"errors"
@@ -13,11 +14,29 @@ const MaxHelper = 32 << 20
 // Activate installs one verified image and its digest atomically. Never accept
 // an empty policy or a caller-supplied digest for different bytes.
 func (s *Store) Activate(data []byte, digest [32]byte) error {
+	return s.ActivateContext(context.Background(), data, digest)
+}
+
+// ActivateContext rolls back an interrupted replacement before commit.
+func (s *Store) ActivateContext(ctx context.Context, data []byte, digest [32]byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if len(data) == 0 || len(data) > MaxHelper || sha256.Sum256(data) != digest {
 		return errors.New("invalid helper bytes")
 	}
-	_, err := s.db.Exec("INSERT OR REPLACE INTO native_policy(slot,digest,image) VALUES(1,?,?)", digest[:], data)
-	return err
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, "INSERT OR REPLACE INTO native_policy(slot,digest,image) VALUES(1,?,?)", digest[:], data); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // Native returns a private snapshot, validated before any execution.
