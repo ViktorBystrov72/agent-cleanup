@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -72,17 +73,22 @@ func activate(ctx context.Context, c config, s *registry.Store, path string, ver
 		}
 		_, e = flag.WriteString(requiredMarker)
 		if e = errors.Join(e, flag.Sync(), flag.Close()); e != nil {
-			os.Remove(c.marker())
+			if ctx.Err() == nil {
+				os.Remove(c.marker())
+			}
 			return e
 		}
 	}
-	if err := s.Activate(b, digest); err != nil {
-		if !exists {
+	// An interrupted first install with a marker must keep collection blocked.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := s.ActivateContext(ctx, b, digest); err != nil {
+		if !exists && ctx.Err() == nil {
 			os.Remove(c.marker())
 		}
 		return err
 	}
-	fmt.Println("Rattle enabled: 3232 decisions matched")
 	return nil
 }
 
@@ -110,15 +116,82 @@ func verifyGate(ctx context.Context, c config, s *registry.Store, verify verifie
 }
 
 func tierInput(free uint64) uint64 { return min(free/gib, 100) }
+
 func rattleStatus(ctx context.Context, c config, s *registry.Store) error {
-	active, err := verifyGate(ctx, c, s, policy.Verify)
+	return rattleCommand(ctx, c, s, "check-rattle", nil, policy.Verify, os.Stdout)
+}
+
+func digestCheck(args []string) (verifier, error) {
+	if len(args) == 0 {
+		return nil, nil
+	}
+	var expected [sha256.Size]byte
+	if len(args) != 2 || args[0] != "--sha256" || len(args[1]) != hex.EncodedLen(len(expected)) {
+		return nil, errors.New("expected --sha256 followed by 64 hexadecimal digits")
+	}
+	if _, err := hex.Decode(expected[:], []byte(args[1])); err != nil {
+		return nil, errors.New("invalid SHA-256")
+	}
+	return func(ctx context.Context, data []byte) error {
+		if sha256.Sum256(data) != expected {
+			return errors.New("Rattle SHA-256 mismatch")
+		}
+		return ctx.Err()
+	}, nil
+}
+
+func rattleCommand(ctx context.Context, c config, s *registry.Store, op string, args []string, verify verifier, out io.Writer) error {
+	enable := op == "enable-rattle"
+	var path string
+	if enable {
+		if len(args) == 0 || !filepath.IsAbs(args[0]) {
+			return errors.New("expected absolute helper path")
+		}
+		path, args = args[0], args[1:]
+	}
+
+	match, err := digestCheck(args)
 	if err != nil {
 		return err
 	}
-	if active {
-		fmt.Println("Rattle enabled: 3232 decisions matched")
-	} else {
-		fmt.Println("Rattle not configured")
+	check := verify
+	if match != nil {
+		check = func(ctx context.Context, data []byte) error {
+			if err := match(ctx, data); err != nil {
+				return err
+			}
+			if err := verify(ctx, data); err != nil {
+				return err
+			}
+			return ctx.Err()
+		}
 	}
-	return nil
+
+	if enable {
+		if err := activate(ctx, c, s, path, check); err != nil {
+			return err
+		}
+		if match != nil {
+			// The write has committed. Confirm the marker and stored image
+			// without executing the candidate again or attempting rollback.
+			active, err := verifyGate(ctx, c, s, match)
+			if err != nil || !active || ctx.Err() != nil {
+				return errors.New("Rattle activation committed but unconfirmed. Run check-rattle --sha256 HEX")
+			}
+		}
+	} else {
+		active, err := verifyGate(ctx, c, s, check)
+		if err != nil {
+			return err
+		}
+		if !active {
+			if match != nil {
+				return errors.New("Rattle is not active")
+			}
+			_, err := fmt.Fprintln(out, "Rattle not configured")
+			return err
+		}
+	}
+	_, err = fmt.Fprintln(out, "Rattle enabled: 3232 decisions matched")
+	return err
 }
