@@ -1,0 +1,22 @@
+#![dialect(Rust)]
+
+// Return the pressure tier and eligibility independently.
+pub fn decide(
+    free_gib: u64,
+    verified: bool,
+    finished: bool,
+    active: bool,
+    shared: bool,
+    protected: bool,
+) -> (&'static str, bool) {
+    let tier = if free_gib < 40 {
+        "emergency"
+    } else if free_gib < 70 {
+        "low"
+    } else if free_gib < 100 {
+        "watch"
+    } else {
+        "normal"
+    };
+    (tier, verified && finished && !active && !shared && !protected)
+}
