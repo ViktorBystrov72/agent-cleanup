@@ -1,0 +1,12 @@
+/agent-cleanup
+/bin/
+/dist/
+/local/
+/openspec/
+*.sqlite*
+*.db
+*.log
+*.out
+.env*
+*.local.*
+.DS_Store
