@@ -8,6 +8,9 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+
+	"github.com/ViktorBystrov72/agent-cleanup/internal/guard"
+	"github.com/ViktorBystrov72/agent-cleanup/internal/model"
 )
 
 func check(t *testing.T, err error) {
@@ -25,7 +28,8 @@ func file(t *testing.T, path, content string) {
 
 func fixture(t *testing.T) (Options, string, string) {
 	t.Helper()
-	dir := t.TempDir()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	check(t, err)
 	bin := filepath.Join(dir, "bb")
 	file(t, bin, `#!/bin/sh
 [ "$1 $2 $3 $4 $5 $6 $7 $8" = "thread list --include-archived --include-hidden --json --limit 200 --offset" ] || exit 1
@@ -218,5 +222,95 @@ func TestBBOnlyPath(t *testing.T) {
 	o.NodeDir = "relative"
 	if !strings.Contains(report(t, o), "STALE") {
 		t.Fatal("relative path accepted")
+	}
+}
+
+func auditTree(t *testing.T, root, name string) model.Observation {
+	t.Helper()
+	path := filepath.Join(root, name)
+	file(t, filepath.Join(path, "data"), strings.Repeat("x", 8192))
+	id, err := guard.Identity(path)
+	check(t, err)
+	return model.Observation{Root: root, Path: path, Kind: "worktree", Identity: id, Agent: "demo", Evidence: "hook", Allocated: -1}
+}
+
+func TestWorktreeAllocation(t *testing.T) {
+	opts, storage, trees := fixture(t)
+	root := filepath.Join(filepath.Dir(opts.Output), "copies")
+	tree := auditTree(t, root, "checkout")
+	opts.Roots = append(opts.Roots, root, root, root+"-missing", trees)
+	var size int64
+	for _, path := range []string{tree.Path, filepath.Join(tree.Path, "data")} {
+		info, err := os.Lstat(path)
+		check(t, err)
+		size += info.Sys().(*syscall.Stat_t).Blocks * 512
+	}
+	file(t, filepath.Join(os.Getenv("PAGES"), "0"), `[{"id":"thr_gone","deletedAt":1}]`)
+	opts.Activity = &model.Activity{Observations: []model.Observation{tree, auditTree(t, trees, "thr_gone-1"), auditTree(t, storage, "thr_gone")}}
+	before := activityText(t, *opts.Activity)
+	got := report(t, opts)
+	for _, want := range []string{
+		"Some disk entries were inaccessible",
+		fmt.Sprintf("| `worktree` | 1 | 0 | 1 | 0 | 0 | %d | 0 |", size),
+		fmt.Sprintf("| `demo` | `hook` | 1 | %d | 0 |", size),
+		fmt.Sprintf("| `demo` | `hook` | - | unknown | unknown | %d |", size),
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %q in %s", want, got)
+		}
+	}
+	if strings.Contains(got, "thr_gone") || activityText(t, *opts.Activity) != before {
+		t.Fatal("exposed deleted storage or modified the input snapshot")
+	}
+}
+
+func TestWorktreeMeasurementValidity(t *testing.T) {
+	opts, _, _ := fixture(t)
+	root := filepath.Join(filepath.Dir(opts.Output), "copies")
+	good := auditTree(t, root, "tree-other")
+	partial := auditTree(t, root, "tree")
+	replaced := auditTree(t, root, "replaced")
+	outside := auditTree(t, root+"-other", "tree-other")
+	disk, err := scan(t.Context(), opts.BBHome, []string{root}, nil)
+	check(t, err)
+	disk.invalidate(filepath.Join(partial.Path, "nested", "unreadable"))
+	check(t, os.Rename(replaced.Path, replaced.Path+"-old"))
+	replacement := auditTree(t, root, "replaced")
+	check(t, os.Remove(filepath.Join(good.Path, "data")))
+	wrongRoot := good
+	wrongRoot.Root = filepath.Dir(root)
+	a := model.Activity{Observations: []model.Observation{good, partial, replaced, replacement, outside, wrongRoot}}
+	got := disk.activity(a, opts.BBHome, opts.BBHome)
+	if len(got.Observations) != len(a.Observations) {
+		t.Fatal("missing observations")
+	}
+	if old := got.Observations[2]; !old.Stale || old.Agent != "" || old.Evidence != "" || a.Observations[2].Stale {
+		t.Fatal("a replacement inherited activity during the audit")
+	}
+	if got.Observations[3].Stale {
+		t.Fatal("marked replacement itself stale")
+	}
+	for i, o := range got.Observations {
+		want := int64(-1)
+		if i == 0 {
+			want = disk.roots[root]["tree-other"]
+		}
+		if o.Allocated != want || a.Observations[i].Allocated != -1 {
+			t.Fatalf("row %d: got %d, want %d", i, o.Allocated, want)
+		}
+	}
+}
+
+func TestDeletedBeforeFailedRefresh(t *testing.T) {
+	opts, _, _ := fixture(t)
+	report(t, opts)
+	file(t, filepath.Join(os.Getenv("PAGES"), "bb"), `#!/bin/sh
+[ ! -e "$PAGES/second" ] || exit 1
+: > "$PAGES/second"
+echo '[{"id":"thr_a","deletedAt":1}]'
+`)
+	got := report(t, opts)
+	if !strings.Contains(got, "STALE") || strings.Contains(got, "thr_a") || !strings.Contains(got, "| thr_b |") {
+		t.Fatal("failed refresh restored a deletion or lost an unrelated row")
 	}
 }
