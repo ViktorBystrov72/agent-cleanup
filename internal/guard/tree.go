@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -26,6 +27,10 @@ type snapshot struct {
 	entries              map[string]os.FileInfo
 	ids                  map[key]bool
 	visited              int
+	allocated            int64
+	validate             func(os.FileInfo) error
+	mutated              bool
+	ready                func() error
 }
 
 // Each Root is used with a single component. Keep the parent open until
@@ -133,6 +138,11 @@ func (s *snapshot) walk(ctx context.Context, parent *os.Root, path string, actio
 	if strings.EqualFold(name, ".git") && !(s.worktree && filepath.Dir(path) == s.path && f.Mode().IsRegular()) {
 		return unsafePath
 	}
+	if s.validate != nil {
+		if err := s.validate(f); err != nil {
+			return err
+		}
+	}
 	s.visited++
 	k := id(f)
 	if s.blocked[k] || s.reserved[k.String()] {
@@ -148,6 +158,12 @@ func (s *snapshot) walk(ctx context.Context, parent *os.Root, path string, actio
 	if action == record {
 		if s.ids[k] {
 			return unsafePath
+		}
+		blocks := f.Sys().(*syscall.Stat_t).Blocks
+		if s.allocated < 0 || blocks < 0 || blocks > (math.MaxInt64-s.allocated)/512 {
+			s.allocated = -1
+		} else {
+			s.allocated += blocks * 512
 		}
 		s.ids[k] = true
 		s.entries[path] = f
@@ -175,6 +191,11 @@ func (s *snapshot) walk(ctx context.Context, parent *os.Root, path string, actio
 	}
 	if action == unlink {
 		// Do not use RemoveAll: a newly arrived child must never be removed.
+		if !s.mutated && s.ready != nil {
+			if err := s.ready(); err != nil {
+				return err
+			}
+		}
 		if !s.attached(filepath.Dir(path)) {
 			return changed
 		}
@@ -182,12 +203,21 @@ func (s *snapshot) walk(ctx context.Context, parent *os.Root, path string, actio
 		if err != nil || !ordinary(now) || !os.SameFile(f, now) {
 			return changed
 		}
+		if !now.IsDir() && (now.Mode() != f.Mode() || now.Size() != f.Size() || !now.ModTime().Equal(f.ModTime())) {
+			return changed
+		}
+		if s.validate != nil && !now.IsDir() {
+			if err := s.validate(now); err != nil {
+				return err
+			}
+		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if err := parent.Remove(name); err != nil {
 			return errors.New("cannot remove verified entry")
 		}
+		s.mutated = true
 	}
 	return nil
 }
