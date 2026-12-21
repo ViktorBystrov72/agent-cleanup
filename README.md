@@ -1,14 +1,15 @@
 # agent-cleanup
 
-Track temporary resources created by coding agents, preview cleanup, and remove
-only registered objects after their owners finish. A private SQLite registry
-connects a resource to its job, session, purpose and filesystem or Docker
-identity. A daily Markdown snapshot ranks disk usage and BB threads.
+Track coding agents' worktrees, test data and caches. Find the pull or merge
+request for a checkout and see which agent worked there. A private SQLite
+registry records ownership and cleanup decisions. The daily disk report
+shows space usage, including BB threads.
 
-**Default mode is preview.** No global Docker prune, automatic discovery of
-disposable files, branch deletion or BB thread deletion. Treat a registration
-as permission to destroy the entire named object, including future contents.
-Keep user files, credentials and final deliverables outside managed roots.
+**Default mode is preview.** Inventory scans never authorize deletion.
+Cleanup only removes registered objects after their owners finish. It never
+deletes branches or BB threads or runs a global Docker prune. Registration
+allows removal of the entire named object, including future contents. Keep
+user files, credentials and final deliverables outside managed roots.
 
 ## Install
 
@@ -35,9 +36,10 @@ Keep machine-specific rules outside this checkout.
 ## Try one temporary job
 
 ```sh
-agent-cleanup run demo -- sh -c 'echo "temporary" > "$TMPDIR/result"'
+agent-cleanup run --kind test --agent cli demo -- sh -c 'echo "temporary" > "$TMPDIR/result"'
 agent-cleanup status
 agent-cleanup collect
+agent-cleanup report
 ```
 
 The wrapper creates and registers a private job directory. It sets TMPDIR,
@@ -46,6 +48,22 @@ when the child exits. Other files the command creates are outside this scope.
 After inspecting the plan, `agent-cleanup collect --apply` checks **all**
 registrations again and applies eligible removals. It can remove data
 immediately, even during the scheduled trial. There is no undo.
+
+## Find existing worktrees and caches
+
+Add [inventory roots](docs/inventory.md) to your private configuration.
+Start with a local scan. These commands leave the observed objects in place.
+
+```sh
+agent-cleanup sync --local-only
+agent-cleanup inventory --kind worktree
+agent-cleanup report
+```
+
+Set `discover_requests` to `true` to look for requests on trusted hosts.
+`agent-cleanup sync --worktrees-only` refreshes the links immediately.
+Scheduled scans revisit branches even when HEAD stays the same. Use
+`agent-cleanup link --task "$task" "$dest"` to correct an observed task.
 
 ## Resource lifecycle
 
@@ -78,10 +96,9 @@ always blocks cleanup. Use `register --help` for all fields.
 | worktree | Clean linked checkout and confirmed provider merge of the recorded source into the expected target |
 | task-worktree | Same, plus explicit task completion and release of dependent resources |
 
-See [Docker labels and cache policy](docs/resources.md). Shared package stores
-are measured for warnings. To track a cache, register an exclusive subtree
-and renew on use. Never register the entire system module store. No automatic
-removal of unregistered caches or running containers occurs.
+See [Docker labels and cache policy](docs/resources.md). Use
+`agent-cleanup touch "$id"` when reusing a registered cache. Keep shared
+package stores outside managed roots. Scanning a cache never renews its lease.
 
 ## Reuse and merge checks
 
@@ -97,9 +114,21 @@ prefers APFS copy-on-write. Virtual environments are keyed by Python,
 platform and pinned dependencies and verified on reuse. Pass an empty string
 as the lock for a bare environment. [Input constraints](docs/reuse.md).
 
-Register a linked worktree after the final push. Use a conventional HTTPS or
-SSH origin without embedded credentials. A later change to HEAD blocks
-removal. The new source revision must be reviewed independently.
+For a disposable checkout, configure its parent as both a worktree inventory
+root and a managed root. Enable request discovery and supply the expected
+target. This registers the new checkout even before a request exists.
+
+```sh
+agent-cleanup worktree --agent "$agent" --task "$task" --session "$session" \
+  --target "$target_branch" "$repo" "$dest" "$branch" "$base"
+# Finish only after the last push.
+agent-cleanup finish "$session"
+agent-cleanup after-merge
+```
+
+For an existing checkout you own, you can register a specific request after
+the final push. Use a conventional HTTPS or SSH origin without embedded
+credentials. A later change to the recorded HEAD blocks removal.
 
 ```sh
 agent-cleanup register --session "$session" --task "$task" --kind worktree \
@@ -132,6 +161,9 @@ and 0700 on both directories. Edit the generated file locally.
 | roots | Absolute dedicated directories below your home directory. The roots themselves are never disposable. |
 | protected | Additional directories to exclude, including descendants and ancestors |
 | audit_roots | Folders to rank with their direct children. Overlapping rows are not additive. |
+| inventory | Optional list of read-only scan roots with a path, kind and optional task pattern. |
+| discover_requests | Enable request lookup for observed worktrees on trusted hosts. Off by default. |
+| bb_host_id | Optional verified local host ID for matching BB environment metadata to observed paths. |
 | bb_home | Read-only BB data directory. The default BB directory stays protected too. |
 | bb_node_dir | Optional absolute directory containing Node.js for the BB CLI when launchd lacks your shell PATH. Only the BB child receives this addition. |
 | hosts | Exact trusted hostnames. Each maps to an env key and optional file path for that key. |
@@ -160,9 +192,9 @@ the binary. The private profile, registry and reports remain for inspection.
 | Interval | Command | Action |
 | --- | --- | --- |
 | 5 minutes | tick watchdog | Check free space and run pressure policy |
-| 10 minutes | tick merges | Recheck registered worktrees |
-| Hourly | tick collect | Check all resources |
-| Daily | tick audit | Replace the current snapshot |
+| 10 minutes | tick merges | Discover worktrees and requests, then check registered worktrees |
+| Hourly | tick collect | Refresh test, review and build directories and check all registrations |
+| Daily | tick audit | Measure caches and Go modules and replace the current snapshot |
 
 The first full preview starts a 72-hour trial. Automatic removal requires
 both elapsed trial time and an explicit `apply_after`. Watch starts below
@@ -171,7 +203,12 @@ Below 40 GiB the tier is emergency. No threshold overrides any safety check.
 
 ## Disk report and safety limits
 
-Open `~/.local/share/agent-cleanup/disk.md`. Each refresh atomically replaces
+Run `agent-cleanup report` for current registrations, unregistered activity,
+confirmed removals and reasons for keeping data. An interrupted removal
+stays pending. The collector skips it on subsequent runs. Free-space changes
+can include other processes' writes, so the report also lists allocated bytes.
+
+Open `~/.local/share/agent-cleanup/disk.md` for the full audit. Each refresh atomically replaces
 the snapshot. Thread IDs, titles and status come from BB metadata only.
 Sizes include thread storage and managed worktrees, categorized by path.
 Deleted threads disappear on a successful refresh. Unmatched storage is
