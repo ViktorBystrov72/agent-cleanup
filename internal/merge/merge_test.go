@@ -193,21 +193,21 @@ func TestProvider(t *testing.T) {
 	})
 	for _, pair := range [][2]string{{"true", "false"}, {"abc", "wrong"}, {"main", "other"}, {"feature", "other"}, {"fork/", "other/"}, {"team/", "other/"}} {
 		body = strings.Replace(pull(r.SHA), pair[0], pair[1], 1)
-		if merged(t.Context(), r, hosts) == nil {
+		if (Provider{}).merged(t.Context(), r, hosts) == nil {
 			t.Fatalf("accepted mismatch %v", pair)
 		}
 	}
 	r.Origin = "https://git.example.invalid/group/team/example.git"
 	r.MergeURL = "https://git.example.invalid/group/team/example/-/merge_requests/7"
 	body = `{"iid":7,"state":"merged","source_project_id":1,"target_project_id":1,"source_branch":"feature","target_branch":"main","sha":"abc","squash_commit_sha":"different"}`
-	if err := merged(t.Context(), r, hosts); err != nil {
+	if err := (Provider{}).merged(t.Context(), r, hosts); err != nil {
 		t.Fatal(err)
 	}
 	body = strings.Replace(body, "merged", "closed", 1)
-	if merged(t.Context(), r, hosts) == nil {
+	if (Provider{}).merged(t.Context(), r, hosts) == nil {
 		t.Fatal("accepted closed request")
 	}
-	if merged(context.Background(), r, nil) == nil {
+	if (Provider{}).merged(context.Background(), r, nil) == nil {
 		t.Fatal("accepted unknown host")
 	}
 }
@@ -329,5 +329,157 @@ func TestCustomProtectedMetadata(t *testing.T) {
 			t.Fatal("custom BB home accepted")
 		}
 		t.Setenv(name, "")
+	}
+}
+
+func TestRecheckAfterRecording(t *testing.T) {
+	r, _ := fixture(t)
+	hosts := map[string]string{"github.com": ""}
+	mock(t, func(*http.Request) string { return pull(r.SHA) })
+	began := false
+	err := (Provider{}).RemoveAfter(t.Context(), r, hosts, false, func() error {
+		if !began {
+			t.Fatal("process check must follow recording")
+		}
+		return nil
+	}, func() error {
+		began = true
+		moved := r.Path + "-old"
+		if err := os.Rename(r.Path, moved); err != nil {
+			t.Fatal(err)
+		}
+		write(t, r.Path+"/user-file", "keep")
+		return nil
+	}, idleProcesses)
+	if !began || !errors.Is(err, errTree) || errors.Is(err, model.ErrUnconfirmed) {
+		t.Fatalf("expected pre-removal refusal, got %v", err)
+	}
+	if identity(t, r.Path+"-old") != r.Identity {
+		t.Fatal("original removed")
+	}
+	if data, err := os.ReadFile(r.Path + "/user-file"); err != nil || string(data) != "keep" {
+		t.Fatal("replacement affected")
+	}
+}
+
+func TestAutomaticRequestBecameAmbiguous(t *testing.T) {
+	r, _ := fixture(t)
+	r.AutoMerge = true
+	r.MergeURL = "https://github.com/fork/example/pull/7"
+	body := strings.ReplaceAll(pull(r.SHA), "team/example", "fork/example")
+	body = strings.Replace(body, `"merged":true`, `"merged":true,"state":"closed"`, 1)
+	details, list := false, false
+	mock(t, func(req *http.Request) string {
+		switch req.URL.Path {
+		case "/repos/fork/example/pulls/7":
+			details = true
+			return body
+		case "/repos/fork/example/pulls":
+			list = details
+			other := strings.Replace(body, `"number":7`, `"number":8`, 1)
+			return "[" + body + "," + other + "]"
+		default:
+			t.Fatal("unexpected request")
+			return ""
+		}
+	})
+	err := (Provider{}).RemoveAfter(t.Context(), r, map[string]string{"github.com": ""}, false, idleProcesses, func() error {
+		t.Fatal("started removing an ambiguous checkout")
+		return nil
+	}, idleProcesses)
+	if err == nil || !list || !strings.Contains(err.Error(), "uniquely merged") || identity(t, r.Path) != r.Identity {
+		t.Fatalf("expected a fresh ambiguity check, got %v", err)
+	}
+}
+
+func TestRelativeCheckoutBacklink(t *testing.T) {
+	r, _ := fixture(t)
+	admin := run(t, r.Path, "rev-parse", "--git-dir")
+	back, err := filepath.Rel(admin, filepath.Join(r.Path, ".git"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(admin, "gitdir"), back+"\n")
+	if err := local(t.Context(), r, false); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(admin, "gitdir"), back+"-other\n")
+	if err := local(t.Context(), r, false); !errors.Is(err, errTree) {
+		t.Fatal("accepted wrong relative backlink")
+	}
+}
+
+func TestUnsafeBacklinkNeverReachesGit(t *testing.T) {
+	for _, kind := range []string{"symlink", "fifo", "oversize", "hardlink"} {
+		t.Run(kind, func(t *testing.T) {
+			r, _ := fixture(t)
+			admin := run(t, r.Path, "rev-parse", "--git-dir")
+			back := filepath.Join(admin, "gitdir")
+			bb := filepath.Join(filepath.Dir(r.Path), ".bb", "saved")
+			write(t, bb, r.Path+"/.git\n")
+			if err := os.Remove(back); err != nil {
+				t.Fatal(err)
+			}
+			var err error
+			switch kind {
+			case "symlink":
+				err = os.Symlink(bb, back)
+			case "fifo":
+				err = syscall.Mkfifo(back, 0600)
+			case "oversize":
+				write(t, back, strings.Repeat("A", 8193))
+			case "hardlink":
+				err = os.Link(bb, back)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			bin := t.TempDir()
+			marker := filepath.Join(bin, "called")
+			write(t, filepath.Join(bin, "git"), "#!/bin/sh\n: > \"${0%/*}/called\"\nexit 1\n")
+			t.Setenv("PATH", bin)
+			if err := command(t.Context(), r.Path, "--version").Run(); err == nil {
+				t.Fatal("unexpected mock success")
+			}
+			if err := os.Remove(marker); err != nil {
+				t.Fatal("mock did not detect the control Git invocation")
+			}
+			if err := local(t.Context(), r, false); !errors.Is(err, errTree) {
+				t.Fatal("unsafe pointer accepted")
+			}
+			if _, err := os.Stat(marker); !os.IsNotExist(err) {
+				t.Fatal("ran Git before inspecting pointers")
+			}
+			if _, err := os.Stat(bb); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestFinalVetoPreservesCheckout(t *testing.T) {
+	r, _ := fixture(t)
+	mock(t, func(*http.Request) string { return pull(r.SHA) })
+	veto := errors.New("revoked permission")
+	err := (Provider{}).RemoveAfter(t.Context(), r, map[string]string{"github.com": ""}, false, idleProcesses, idleProcesses, func() error { return veto })
+	if !errors.Is(err, veto) || identity(t, r.Path) != r.Identity {
+		t.Fatal("checkout removed after veto")
+	}
+}
+
+func TestCheckoutReplacedWhileWaitingForBarrier(t *testing.T) {
+	r, main := fixture(t)
+	mock(t, func(*http.Request) string { return pull(r.SHA) })
+	oldPath := r.Path + "-original"
+	err := (Provider{}).RemoveAfter(t.Context(), r, map[string]string{"github.com": ""}, false, idleProcesses, idleProcesses, func() error {
+		run(t, main, "worktree", "move", r.Path, oldPath)
+		run(t, main, "worktree", "add", "-b", "replacement", r.Path, "main")
+		return nil
+	})
+	if !errors.Is(err, errTree) || errors.Is(err, model.ErrUnconfirmed) {
+		t.Fatalf("expected a pre-mutation refusal, got %v", err)
+	}
+	if identity(t, oldPath) != r.Identity || run(t, r.Path, "symbolic-ref", "HEAD") != "refs/heads/replacement" {
+		t.Fatal("lost original or replacement checkout")
 	}
 }
