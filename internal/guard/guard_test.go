@@ -240,3 +240,53 @@ func TestMovedOwner(t *testing.T) {
 	_, err = os.Stat(r.Path)
 	must(t, err)
 }
+
+func TestLateActivityAfterRecording(t *testing.T) {
+	for _, event := range []string{"busy", "recent use", "replacement", "cancelled"} {
+		t.Run(event, func(t *testing.T) {
+			r, roots, file := fixture(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			recent := errors.New("recent use")
+			began := false
+			probe := func(context.Context, map[key]bool) error {
+				if began && event == "busy" {
+					return busy
+				}
+				return nil
+			}
+			validate := func(info os.FileInfo) error {
+				if began && event == "recent use" && info.Mode().IsRegular() {
+					return recent
+				}
+				return nil
+			}
+			begin := func(size int64) error {
+				if size < 0 || began {
+					t.Fatal("invalid attempt")
+				}
+				began = true
+				switch event {
+				case "replacement":
+					must(t, os.Rename(file, file+"-old"))
+					must(t, os.WriteFile(file, []byte("keep"), 0600))
+				case "cancelled":
+					cancel()
+				}
+				return nil
+			}
+			err := guarded(ctx, r, roots, nil, true, probe, begin, validate, nil)
+			if !began || err == nil || errors.Is(err, model.ErrUnconfirmed) {
+				t.Fatalf("unexpected attempt outcome %v", err)
+			}
+			if event == "busy" && !errors.Is(err, busy) || event == "recent use" && !errors.Is(err, recent) {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(file)
+			must(t, err)
+			if string(data) != "keep" {
+				t.Fatal("late activity ignored")
+			}
+		})
+	}
+}
