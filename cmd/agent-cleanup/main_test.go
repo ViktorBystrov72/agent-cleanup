@@ -68,14 +68,14 @@ func TestSessionEvents(t *testing.T) {
 	must(t, withStore(c, func(s *registry.Store) error {
 		for _, event := range []string{"SessionStart", "UserPromptSubmit", "Stop", "SessionEnd"} {
 			now := time.Now().UTC()
-			must(t, hook(s, []string{"codex", event}, strings.NewReader(`{"session_id":"abc","input":"ignored"}`), now))
+			must(t, hook(t.Context(), c, s, []string{"codex", event}, strings.NewReader(`{"session_id":"abc","input":"ignored"}`), now))
 			rows, err := s.List()
 			must(t, err)
 			if len(rows) != 1 || rows[0].Finished.IsZero() == (event == "SessionEnd") {
 				t.Fatalf("unexpected state on %s", event)
 			}
 		}
-		if err := hook(s, []string{"codex", "SessionEnd"}, strings.NewReader("{}"), time.Now()); err == nil {
+		if err := hook(t.Context(), c, s, []string{"codex", "SessionEnd"}, strings.NewReader("{}"), time.Now()); err == nil {
 			t.Fatal("missing session")
 		}
 		return nil
