@@ -15,6 +15,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/ViktorBystrov72/agent-cleanup/internal/guard"
+	"github.com/ViktorBystrov72/agent-cleanup/internal/model"
 )
 
 // Options supplies absolute scan roots, the BB data directory and a private
@@ -24,6 +27,7 @@ type Options struct {
 	BBHome, Output, NodeDir string
 	FreeBytes               uint64
 	Warnings                []string
+	Activity                *model.Activity
 }
 
 type thread struct {
@@ -148,7 +152,14 @@ func Write(ctx context.Context, opts Options) error {
 	// Refresh membership after walking large stores; a thread can disappear
 	// during a scan even when its old directory is still on disk.
 	if complete {
+		previous := threads
 		threads, complete = list(ctx, opts.NodeDir)
+		// An incomplete refresh must not restore a known deletion from prior rows.
+		for id, t := range previous {
+			if t.DeletedAt != nil {
+				threads[id] = t
+			}
+		}
 	}
 	rows := make(map[string]row)
 	var b bytes.Buffer
@@ -173,6 +184,10 @@ func Write(ctx context.Context, opts Options) error {
 		fmt.Fprintln(&b, "- Some disk entries were inaccessible. Root sizes are incomplete.")
 	}
 	disk.writeRoots(&b)
+	if opts.Activity != nil {
+		b.WriteByte('\n')
+		writeActivity(&b, disk.activity(*opts.Activity, home, opts.BBHome))
+	}
 	for id, t := range threads {
 		if t.DeletedAt != nil {
 			delete(rows, id)
@@ -204,6 +219,32 @@ func Write(ctx context.Context, opts Options) error {
 	}
 	fmt.Fprintf(&b, "Allocated bytes: %d\n", unmatched)
 	return publish(ctx, path, b.Bytes())
+}
+
+// Enrich a private copy only. Store paths may expose even deleted thread IDs.
+func (d diskScan) activity(a model.Activity, home, configuredHome string) model.Activity {
+	stores := append(bbStores(home), bbStores(configuredHome)...)
+	rows := make([]model.Observation, 0, len(a.Observations))
+	for _, o := range a.Observations {
+		path, root := filepath.Clean(o.Path), filepath.Clean(o.Root)
+		if slices.ContainsFunc(stores, func(store string) bool {
+			return within(path, store) || within(root, store)
+		}) {
+			continue
+		}
+		if o.Kind == "worktree" && !o.Stale {
+			o.Allocated = -1
+			current, err := guard.Identity(o.Path)
+			if err != nil || current != o.Identity {
+				o.Stale, o.Agent, o.Evidence = true, "", ""
+			} else if d.roots[o.Root] != nil && d.childIDs[o.Path] == o.Identity && filepath.Dir(o.Path) == o.Root {
+				o.Allocated = d.roots[o.Root][filepath.Base(o.Path)]
+			}
+		}
+		rows = append(rows, o)
+	}
+	a.Observations = rows
+	return a
 }
 
 func keys[V any](m map[string]V) []string {
