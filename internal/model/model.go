@@ -9,5 +9,5 @@ type Resource struct {
 	ID, Task, Agent, Session, Kind, Path, Purpose      string
 	MergeURL, SHA, Branch, Target, Origin, Identity    string
 	Created, LastUsed, LeaseUntil, Finished, Completed time.Time
-	Failed, Shared                                     bool
+	Failed, Shared, AutoMerge                          bool
 }
