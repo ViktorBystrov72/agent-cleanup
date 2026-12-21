@@ -17,20 +17,35 @@ Linux clients can use the hook interface independently of launchd.
 Each file under `~/Library/LaunchAgents/io.github.agent-cleanup.<name>.plist`
 runs the executable directly with two arguments. The name is the last argument.
 
-| Arguments | StartInterval |
-| --- | --- |
-| `tick watchdog` | 300 seconds |
-| `tick merges` | 600 seconds |
-| `tick collect` | 3,600 seconds |
-| `tick audit` | 86,400 seconds |
+| Arguments | StartInterval | Work |
+| --- | --- | --- |
+| `tick watchdog` | 300 seconds | Check disk pressure. |
+| `tick merges` | 600 seconds | Refresh Git worktrees and check merges. |
+| `tick collect` | 3,600 seconds | Refresh test, review and build inventory and check registered resources. |
+| `tick audit` | 86,400 seconds | Refresh caches and Go modules and write the private disk report. |
+
+These four jobs also handle [inventory](inventory.md). Run
+`agent-cleanup sync` to refresh all configured kinds between ticks or
+`agent-cleanup sync --local-only` to skip request discovery. Refreshing
+inventory never registers or removes observed objects.
 
 The jobs use a fixed `PATH` that searches macOS system directories, the
 bundled bb and Docker Desktop CLIs, then Homebrew on Apple Silicon and Intel.
 Changes to your shell's `PATH` do not affect scheduled jobs.
 
 The intervals apply while the user is logged in. The daily audit has no fixed
-wall-clock time. The CLI must serialize work across jobs with its global lock.
-The installer only locks configuration changes.
+wall-clock time. Cleanup passes run one at a time. Inventory walks and
+provider calls leave the session lock available for hooks. Before recording a
+removal attempt the collector checks that the profile, scheduled opt-in,
+policy and registration still match. It repeats the authorization check
+after any slow verification, immediately before the first removal. New
+registrations wait only for the mutation itself. A changed opt-in stops
+the pass.
+
+macOS can ask for permission when the scheduled executable first opens
+a protected folder such as Documents. Check the folder permission for
+the executable under System Settings, Privacy & Security, Files & Folders.
+A successful terminal run alone does not verify access from launchd.
 
 The CLI owns the profile, three-day dry-run probation and explicit activation.
 Installing jobs never activates deletion. The normal 70/100 GiB thresholds and
@@ -57,8 +72,10 @@ and the agent name `codex` or `claude`.
 | `Stop` | A turn stopped. Keep the session open |
 | `SessionEnd` | Signal the end of the session |
 
-Session end alone does not establish task completion. Never infer it from
-a stopped turn, a timeout or a missing callback.
+A matching working directory can supply an activity hint for an observed
+object. It grants no ownership. For automatic worktree registration, `finish`
+freezes the final source revision. Session end alone does not establish task
+completion. Never infer it from a stopped turn, a timeout or a missing callback.
 
 ### BB and compatible CLI clients
 
