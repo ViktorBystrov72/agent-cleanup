@@ -1,7 +1,8 @@
 # Managed Docker resources and caches
 
-The caller holds the registry lock, checks ownership and overlapping
-registrations, and defers cleanup on any error. A finished session is required
+The collector serializes cleanup passes and reserves each candidate in
+the registry before removal. It checks ownership and overlapping
+registrations and defers cleanup on any error. A finished session is required
 even after a lease expires. Shared resources and active leases stay protected.
 
 ## Docker
@@ -32,13 +33,18 @@ from replacing a volume between inspection and removal.
 
 ## Cache retention
 
+For an existing managed cache, run `agent-cleanup touch ID` on reuse,
+including cache hits. Use the registered resource ID. This restarts the
+retention interval. [Inventory scans](inventory.md) do not renew it.
+Keep shared package stores outside managed roots. A `go-module` job may
+own its private temporary directory only.
+
 `CacheEligible(r, now, pressure)` only evaluates eligibility. The caller
 must verify filesystem identity before deletion. A supplied decimal
-`dev:ino` is also checked during the scan. Record a positive `LastUsed` on
-each use, including cache hits. Filesystem access times can be disabled or
-coarse. File access and modification times and directory modification times
-can extend retention. Scanning a directory can advance its own access time,
-so directory access times are ignored.
+`dev:ino` is also checked during the scan. Filesystem access times can be
+disabled or coarse. File access and modification times and directory
+modification times can extend retention. Scanning a directory can advance
+its own access time, so directory access times are ignored.
 
 | Resource | Minimum time since latest use |
 | --- | --- |
