@@ -1,4 +1,4 @@
-// Package guard verifies local filesystem resources under the caller's collector lock.
+// Package guard verifies local filesystem resources before removal.
 package guard
 
 import (
@@ -156,9 +156,48 @@ func Remove(ctx context.Context, r model.Resource, roots, protected []string, re
 	return collect(ctx, r, roots, protected, true, activity, reserved...)
 }
 
+// Targets is the set of filesystem identities to check for active users.
+type Targets = map[key]bool
+
+// Checker checks process activity on the host by default. Tests can supply
+// an isolated process probe while retaining all filesystem checks.
+type Checker struct {
+	Probe func(context.Context, Targets) error
+}
+
+func (c Checker) inspect(ctx context.Context, targets Targets) error {
+	if c.Probe != nil {
+		return c.Probe(ctx, targets)
+	}
+	return activity(ctx, targets)
+}
+
+// RemoveAfter records the attempt with begin, checks the object again and
+// calls ready immediately before the first unlink. Either callback can veto.
+func (c Checker) RemoveAfter(ctx context.Context, r model.Resource, roots, protected []string, begin func(int64) error, validate func(os.FileInfo) error, ready func() error, reserved ...string) error {
+	if begin == nil || ready == nil {
+		return errors.New("missing removal recorder")
+	}
+	return guarded(ctx, r, roots, protected, true, c.inspect, begin, validate, ready, reserved...)
+}
+
+// CheckSize returns allocated bytes from the same verified scan as Check.
+func (c Checker) CheckSize(ctx context.Context, r model.Resource, roots, protected []string, reserved ...string) (int64, error) {
+	size := int64(-1)
+	err := guarded(ctx, r, roots, protected, false, c.inspect, func(n int64) error {
+		size = n
+		return nil
+	}, nil, nil, reserved...)
+	return size, err
+}
+
 type inspection func(context.Context, map[key]bool) error
 
 func collect(ctx context.Context, r model.Resource, roots, protected []string, remove bool, inspect inspection, reserved ...string) error {
+	return guarded(ctx, r, roots, protected, remove, inspect, nil, nil, nil, reserved...)
+}
+
+func guarded(ctx context.Context, r model.Resource, roots, protected []string, remove bool, inspect inspection, begin func(int64) error, validate func(os.FileInfo) error, ready func() error, reserved ...string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -196,6 +235,8 @@ func collect(ctx context.Context, r model.Resource, roots, protected []string, r
 		return unsafePath
 	}
 	s := snapshot{root: allowed, path: p, identity: r.Identity, worktree: worktree, entries: make(map[string]os.FileInfo), ids: make(map[key]bool)}
+	s.validate = validate
+	s.ready = ready
 	s.reserved = make(map[string]bool, len(reserved))
 	for _, k := range reserved {
 		s.reserved[k] = true
@@ -209,8 +250,27 @@ func collect(ctx context.Context, r model.Resource, roots, protected []string, r
 	if err := s.scan(ctx, protected, verify); err != nil {
 		return err
 	}
+	if begin != nil {
+		if err := begin(s.allocated); err != nil {
+			return err
+		}
+	}
 	if remove {
-		return s.scan(ctx, protected, unlink)
+		if begin != nil {
+			if err := inspect(ctx, s.ids); err != nil {
+				return err
+			}
+			if err := s.scan(ctx, protected, verify); err != nil {
+				return err
+			}
+		}
+		if err := s.scan(ctx, protected, unlink); err != nil {
+			if s.mutated {
+				return errors.Join(model.ErrUnconfirmed, err)
+			}
+			return err
+		}
+		return nil
 	}
 	return ctx.Err()
 }
