@@ -2,6 +2,7 @@ package resources
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -153,5 +154,50 @@ func TestDockerRefusals(t *testing.T) {
 				t.Fatal("removed resource")
 			}
 		})
+	}
+}
+
+func TestVolumeReplacedDuringRecording(t *testing.T) {
+	dir := fakeDocker(t)
+	r := dockerFixture(t, "volume")
+	began := false
+	err := DockerAfter(t.Context(), r, true, func() error {
+		began = true
+		t.Setenv("OBJECT", strings.ReplaceAll(os.Getenv("OBJECT"), "unique", "replacement"))
+		return nil
+	}, func() error { t.Fatal("replacement reached rm"); return nil })
+	if !began || err == nil || errors.Is(err, model.ErrUnconfirmed) {
+		t.Fatalf("expected refusal before rm, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "deleted")); !os.IsNotExist(err) {
+		t.Fatal("removed replacement")
+	}
+}
+
+func TestFinalVetoPreservesDockerObject(t *testing.T) {
+	dir := fakeDocker(t)
+	r := dockerFixture(t, "volume")
+	veto := errors.New("revoked")
+	err := DockerAfter(t.Context(), r, true, func() error { return nil }, func() error { return veto })
+	if !errors.Is(err, veto) {
+		t.Fatalf("expected final veto, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "deleted")); !os.IsNotExist(err) {
+		t.Fatal("removed after veto")
+	}
+}
+
+func TestVolumeReplacedWhileWaitingForBarrier(t *testing.T) {
+	dir := fakeDocker(t)
+	r := dockerFixture(t, "volume")
+	err := DockerAfter(t.Context(), r, true, func() error { return nil }, func() error {
+		t.Setenv("OBJECT", strings.ReplaceAll(os.Getenv("OBJECT"), "unique", "replacement"))
+		return nil
+	})
+	if err == nil || errors.Is(err, model.ErrUnconfirmed) {
+		t.Fatalf("expected a refusal before rm, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "deleted")); !os.IsNotExist(err) {
+		t.Fatal("removed new volume")
 	}
 }
