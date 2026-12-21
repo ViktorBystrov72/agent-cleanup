@@ -107,8 +107,18 @@ func verify(ctx context.Context, host, kind string, r model.Resource) error {
 }
 
 // Docker verifies a finished, exclusive resource and, on apply, rechecks it
-// immediately before a non-forced removal. The caller holds the registry lock.
+// immediately before a non-forced removal. The caller serializes cleanup passes.
 func Docker(ctx context.Context, r model.Resource, apply bool) error {
+	noop := func() error { return nil }
+	return DockerAfter(ctx, r, apply, noop, noop)
+}
+
+// DockerAfter records the attempt between ownership checks so a replacement
+// during the durable write cannot inherit the prior object's authorization.
+func DockerAfter(ctx context.Context, r model.Resource, apply bool, begin, ready func() error) error {
+	if apply && (begin == nil || ready == nil) {
+		return errors.New("missing removal recorder")
+	}
 	now := time.Now()
 	if r.Finished.IsZero() || r.Finished.After(now) || r.LeaseUntil.After(now) || r.Shared || strings.TrimSpace(r.ID) == "" || strings.TrimSpace(r.Identity) == "" {
 		return errors.New("finished session and exclusive Docker ownership required")
@@ -132,7 +142,20 @@ func Docker(ctx context.Context, r model.Resource, apply bool) error {
 	if err = verify(ctx, host, kind, r); err != nil || !apply {
 		return err
 	}
+	if err := begin(); err != nil {
+		return err
+	}
 	if err = verify(ctx, host, kind, r); err != nil {
+		return err
+	}
+	if err := ready(); err != nil {
+		return err
+	}
+	// In particular, volume names can be reused while ready is waiting.
+	if err = verify(ctx, host, kind, r); err != nil {
+		return err
+	}
+	if err = ctx.Err(); err != nil {
 		return err
 	}
 	args := []string{"--host", host, kind, "rm"}
@@ -141,5 +164,8 @@ func Docker(ctx context.Context, r model.Resource, apply bool) error {
 		args = append(args, "--no-prune")
 	}
 	_, err = command(ctx, append(args, "--", r.Path)...)
-	return err
+	if err != nil {
+		return errors.Join(model.ErrUnconfirmed, err)
+	}
+	return nil
 }
