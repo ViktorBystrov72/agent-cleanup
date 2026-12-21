@@ -21,7 +21,20 @@ func (u usage) total() int64 { return u[0] + u[1] + u[2] + u[3] + u[4] }
 type diskScan struct {
 	roots                   map[string]map[string]int64
 	usage                   map[string]usage
+	childIDs                map[string]string
 	partialBB, partialRoots bool
+}
+
+// A failed entry invalidates only measurements containing it, including
+// those from overlapping roots. Keep partial totals for the disk overview.
+func (d diskScan) invalidate(path string) {
+	for ; path != "/"; path = filepath.Dir(path) {
+		delete(d.childIDs, path)
+	}
+}
+
+func bbStores(home string) []string {
+	return []string{filepath.Join(home, "thread-storage"), filepath.Join(home, "plugins/environment-git-worktree/host-data/worktrees")}
 }
 
 var numbered = regexp.MustCompile(`-[0-9]+$`)
@@ -52,8 +65,8 @@ func within(path, root string) bool {
 // Walk each subtree once even when a requested root contains both BB stores.
 // Root and BB totals are separate views of the same allocated blocks.
 func scan(ctx context.Context, home string, roots []string, threads map[string]thread) (diskScan, error) {
-	d := diskScan{roots: make(map[string]map[string]int64), usage: make(map[string]usage)}
-	stores := []string{filepath.Join(home, "thread-storage"), filepath.Join(home, "plugins/environment-git-worktree/host-data/worktrees")}
+	d := diskScan{roots: make(map[string]map[string]int64), usage: make(map[string]usage), childIDs: make(map[string]string)}
+	stores := bbStores(home)
 	paths := []string{}
 	for index, root := range append(slices.Clone(roots), stores...) {
 		if !filepath.IsAbs(root) {
@@ -110,11 +123,12 @@ func scan(ctx context.Context, home string, roots []string, threads map[string]t
 				}
 				info, err = entry.Info()
 			}
-			if os.IsNotExist(err) && path != base {
-				// Concurrent jobs can release files during a long scan.
-				return nil
-			}
 			if err != nil {
+				d.invalidate(path)
+				if os.IsNotExist(err) && path != base {
+					// Concurrent jobs can release files during a long scan.
+					return nil
+				}
 				d.partialRoots = true
 				for _, store := range stores {
 					if within(path, store) {
@@ -137,8 +151,12 @@ func scan(ctx context.Context, home string, roots []string, threads map[string]t
 				if within(path, root) {
 					sizes[""] += size
 					if path != root && !slices.Contains(stores, root) {
-						child, _, _ := strings.Cut(strings.TrimPrefix(path[len(root):], "/"), "/")
+						child, _, nested := strings.Cut(strings.TrimPrefix(path[len(root):], "/"), "/")
 						sizes[child] += size
+						if !nested && info.IsDir() {
+							// Match guard.Identity using the entry observed during this walk.
+							d.childIDs[path] = fmt.Sprintf("%d:%d", key.dev, key.ino)
+						}
 					}
 				}
 			}
@@ -217,10 +235,10 @@ func (d diskScan) writeRoots(w io.Writer) {
 		totals[root] = sizes[""]
 	}
 	for _, root := range ranked(totals) {
-		fmt.Fprintf(w, "- %s — %s\n", cell(root), displaySize(totals[root]))
+		fmt.Fprintf(w, "- %s — %s\n", literal(root), displaySize(totals[root]))
 		for _, child := range ranked(d.roots[root]) {
 			if child != "" {
-				fmt.Fprintf(w, "  - %s — %s\n", cell(child), displaySize(d.roots[root][child]))
+				fmt.Fprintf(w, "  - %s — %s\n", literal(child), displaySize(d.roots[root][child]))
 			}
 		}
 	}
