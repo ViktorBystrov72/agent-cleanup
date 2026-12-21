@@ -46,7 +46,12 @@ func TestDecide(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		dir := t.TempDir()
+		// The native wrapper compares its physical working directory with the
+		// input path. macOS commonly exposes TMPDIR through the /var alias.
+		dir, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
 		main := filepath.Join(dir, "main.rt")
 		harness := string(source) + `
 fn report(result: (&'static str, bool)) {
