@@ -13,6 +13,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/ViktorBystrov72/agent-cleanup/internal/inventory"
 	"github.com/ViktorBystrov72/agent-cleanup/internal/model"
 )
 
@@ -22,27 +23,60 @@ var (
 	notePath = regexp.MustCompile(`^openspec/changes/[^/]+/notes\.md(\.lock)?$`)
 )
 
+// Check verifies a worktree against a static allowlist.
+func Check(ctx context.Context, r model.Resource, hosts map[string]string, allowNotes bool, protected ...string) error {
+	return (Provider{}).Check(ctx, r, hosts, allowNotes, protected...)
+}
+
 // Check verifies local ownership and cleanliness and queries the trusted provider.
 // Hosts maps exact hostnames to token values, including empty values for public APIs.
-// The caller enforces session, lease and completion policy under its registry lock.
-func Check(ctx context.Context, r model.Resource, hosts map[string]string, allowNotes bool, protected ...string) error {
+// The caller enforces session, lease and completion policy.
+func (p Provider) Check(ctx context.Context, r model.Resource, hosts map[string]string, allowNotes bool, protected ...string) error {
 	if r.Branch == "" || r.Target == "" || r.Origin == "" || r.SHA == "" || r.Shared || (r.Kind != "worktree" && r.Kind != "task-worktree") {
 		return errTree
 	}
 	if err := local(ctx, r, allowNotes, protected...); err != nil {
 		return err
 	}
-	return merged(ctx, r, hosts)
+	if err := p.merged(ctx, r, hosts); err != nil {
+		return err
+	}
+	if r.AutoMerge {
+		// A second request may have appeared since the last inventory scan.
+		match, err := p.Discover(ctx, model.Observation{
+			Origin: r.Origin, Branch: r.Branch, SHA: r.SHA, Target: r.Target,
+		}, hosts)
+		if err != nil {
+			return err
+		}
+		if match.State != "merged" || match.URL != r.MergeURL || match.Target != r.Target {
+			return errors.New("automatic request is no longer uniquely merged")
+		}
+	}
+	return nil
 }
 
 // RemoveChecked repeats Check under the caller's lock. After network I/O,
 // it requires a successful active-process check and a final local inspection.
 // Git removes only the linked tree and keeps its branch.
 func RemoveChecked(ctx context.Context, r model.Resource, hosts map[string]string, allowNotes bool, revalidate func() error, protected ...string) error {
+	noop := func() error { return nil }
+	return (Provider{}).RemoveAfter(ctx, r, hosts, allowNotes, revalidate, noop, noop, protected...)
+}
+
+// RemoveAfter records an attempt before the final process and checkout
+// checks. A slow durable write must not invalidate those checks.
+func (p Provider) RemoveAfter(ctx context.Context, r model.Resource, hosts map[string]string, allowNotes bool, revalidate, begin, ready func() error, protected ...string) error {
+	if begin == nil || ready == nil {
+		return errors.New("missing removal recorder")
+	}
 	if revalidate == nil {
 		return errors.New("active-process check required")
 	}
-	if err := Check(ctx, r, hosts, allowNotes, protected...); err != nil {
+	if err := p.Check(ctx, r, hosts, allowNotes, protected...); err != nil {
+		return err
+	}
+	if err := begin(); err != nil {
 		return err
 	}
 	if err := revalidate(); err != nil {
@@ -51,8 +85,19 @@ func RemoveChecked(ctx context.Context, r model.Resource, hosts map[string]strin
 	if err := local(ctx, r, allowNotes, protected...); err != nil {
 		return err
 	}
+	if err := ready(); err != nil {
+		return err
+	}
+	// Acquiring the registration barrier may have taken time. Bind the
+	// final Git command to the same directory, branch and source revision.
+	if err := verifyPointers(ctx, r, protected); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if _, err := git(ctx, r.Path, "worktree", "remove", "--", r.Path); err != nil {
-		return errors.New("git refused worktree removal")
+		return errors.Join(model.ErrUnconfirmed, errors.New("git refused worktree removal"))
 	}
 	return nil
 }
@@ -104,6 +149,27 @@ func safeDirectory(path string) bool {
 	return err == nil && real == path
 }
 
+// Inspect reads the bounded, single-link marker, common directory and
+// backlink without executing Git or opening a FIFO. Do this before Git
+// sees the checkout, and again after its potentially long status walk.
+func verifyPointers(ctx context.Context, r model.Resource, protected []string) error {
+	paths := append([]string{}, protected...)
+	for _, name := range []string{"BB_HOME", "BB_DATA_DIR"} {
+		if value := os.Getenv(name); value != "" {
+			paths = append(paths, value)
+		}
+	}
+	root := inventory.Root{Path: filepath.Dir(r.Path), Kind: "worktree"}
+	o, err := inventory.Inspect(ctx, root, r.Path, paths)
+	if err != nil || o.Identity != r.Identity {
+		return errTree
+	}
+	if o.Origin != r.Origin || o.Branch != r.Branch || o.SHA != r.SHA {
+		return errMismatch
+	}
+	return nil
+}
+
 func local(ctx context.Context, r model.Resource, allowNotes bool, protected ...string) error {
 	path := r.Path
 	info, err := os.Lstat(path)
@@ -114,9 +180,8 @@ func local(ctx context.Context, r model.Resource, allowNotes bool, protected ...
 	if !ok || fmt.Sprintf("%d:%d", st.Dev, st.Ino) != r.Identity {
 		return errTree
 	}
-	dot, err := os.Lstat(filepath.Join(path, ".git"))
-	if err != nil || !dot.Mode().IsRegular() {
-		return errTree
+	if err := verifyPointers(ctx, r, protected); err != nil {
+		return err
 	}
 	dirs, err := git(ctx, path, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir", "--git-common-dir")
 	parts := strings.Split(dirs, "\n")
@@ -124,11 +189,7 @@ func local(ctx context.Context, r model.Resource, allowNotes bool, protected ...
 		return errTree
 	}
 	admin, common := parts[1], parts[2]
-	if !safeDirectory(admin) || !safeDirectory(common) || !outside(common, protected) {
-		return errTree
-	}
-	back, err := os.ReadFile(filepath.Join(admin, "gitdir"))
-	if err != nil || strings.TrimSuffix(string(back), "\n") != filepath.Join(path, ".git") {
+	if !safeDirectory(admin) || !safeDirectory(common) || !outside(common, protected) || !outside(admin, protected) {
 		return errTree
 	}
 	if err := idle(admin, common); err != nil {
