@@ -15,7 +15,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
-	"strings"
+	"slices"
 	"syscall"
 	"time"
 
@@ -29,18 +29,24 @@ import (
 
 const help = `agent-cleanup — track disposable resources and verify ownership before deletion
 
-  init | doctor | status | audit
+  init | doctor | status | audit | report
+  sync [--local-only] [--worktrees-only] [--limit N]
+                                   refresh configured inventory without cleaning
+  inventory [--kind KIND] [--json] inspect observed objects
+  link --task ID [--target BRANCH] PATH | link --clear PATH
+                                   correct a worktree observation
+  touch ID                         record cache reuse
   check-rattle [--sha256 HEX]      check the optional policy or require a matching active image
   rattle-source                    print the Rattle verification program
   enable-rattle ABSOLUTE_PATH [--sha256 HEX]
                                    verify and activate a trusted local build
   start SESSION | renew SESSION | finish [--failed] SESSION | complete TASK
   register --task TASK --session SESSION --kind KIND --path PATH [options]
-  run TASK -- COMMAND [ARGS...]     create a registered per-command temp directory
+  run [--kind KIND] [--agent NAME] [--purpose TEXT] TASK -- COMMAND [ARGS...]
   collect [--apply]                plan all eligible removals
   after-merge [--apply]            restrict the plan to merged worktrees
   install [--hooks] | uninstall    manage per-user macOS launchd jobs
-  worktree REPO DEST BRANCH BASE   use a local clone
+  worktree [--agent NAME] [--task ID --session ID --target BRANCH] REPO DEST BRANCH BASE
   venv PYTHON LOCK                 reuse a verified environment
   clone SRC DEST                   copy a file or tree, preferring APFS
   hook AGENT EVENT                 consume session JSON from stdin
@@ -58,7 +64,7 @@ func randomID() (string, error) {
 	return hex.EncodeToString(b[:]), err
 }
 
-func register(c config, s *registry.Store, args []string, now time.Time) error {
+func register(ctx context.Context, c config, s *registry.Store, args []string, now time.Time, created *reuse.Creation) error {
 	var r model.Resource
 	f := flag.NewFlagSet("register", flag.ContinueOnError)
 	f.StringVar(&r.Task, "task", "", "task identifier")
@@ -71,6 +77,7 @@ func register(c config, s *registry.Store, args []string, now time.Time) error {
 	f.StringVar(&r.Identity, "identity", "", "Docker ownership nonce")
 	f.BoolVar(&r.Shared, "shared", false, "track but never remove")
 	f.StringVar(&r.MergeURL, "merge", "", "trusted pull or merge request URL")
+	f.BoolVar(&r.AutoMerge, "auto-merge", false, "discover the request after the final push")
 	f.StringVar(&r.Target, "target", "", "expected target branch")
 	if err := f.Parse(args); err != nil {
 		return err
@@ -104,30 +111,44 @@ func register(c config, s *registry.Store, args []string, now time.Time) error {
 	if !validID(r.ID) {
 		return errors.New("invalid resource ID")
 	}
+	var observation model.Observation
+	var observing bool
 	if gitKind(r.Kind) {
-		if !strings.HasPrefix(r.MergeURL, "https://") || strings.ContainsAny(r.MergeURL, "@?# \n\t") || r.Target == "" {
-			return errors.New("worktrees require --merge HTTPS URL and --target")
+		var err error
+		observation, observing, err = setRevision(ctx, c, &r)
+		if err != nil {
+			return err
 		}
-		for field, argv := range map[*string][]string{&r.Origin: {"config", "--get", "remote.origin.url"}, &r.Branch: {"symbolic-ref", "--short", "HEAD"}, &r.SHA: {"rev-parse", "--verify", "HEAD"}} {
-			cmd := exec.Command("git", append([]string{"-C", r.Path, "-c", "core.hooksPath=/dev/null"}, argv...)...)
-			cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0"}
-			data, err := cmd.Output()
-			if err != nil {
-				return errors.New("cannot establish worktree revision")
-			}
-			*field = strings.TrimSpace(string(data))
-		}
-		if strings.ContainsAny(strings.TrimPrefix(strings.TrimPrefix(r.Origin, "git@"), "ssh://git@"), "@?# \n\t") {
-			return errors.New("credential-bearing origin rejected")
-		}
-	} else if r.MergeURL != "" || r.Target != "" {
+	} else if r.MergeURL != "" || r.Target != "" || r.AutoMerge {
 		return errors.New("only worktrees may specify a merge")
+	}
+	if created != nil {
+		if !observing || !matchesCreation(observation, *created) || created.Check(ctx, r.Path, c.protected()) != nil {
+			return errors.New("new worktree changed before registration")
+		}
 	}
 	if err := s.Put(r); err != nil {
 		return err
 	}
+	if observing {
+		observation.Seen = now
+		if err := s.Observe(observation); err != nil {
+			return fmt.Errorf("registered %s, run sync to refresh inventory: %w", r.ID, err)
+		}
+	}
 	fmt.Println(r.ID)
 	return nil
+}
+
+// Only creation of a new registration competes with the mutation itself.
+// Session hooks need neither this barrier nor the long-running cleanup lock.
+func withRegistration(c config, fn func(*registry.Store) error) error {
+	l, err := lock(c.state, "registration")
+	if err != nil {
+		return err
+	}
+	defer l.Close()
+	return withStore(c, fn)
 }
 
 func withStore(c config, fn func(*registry.Store) error) error {
@@ -144,30 +165,52 @@ func withStore(c config, fn func(*registry.Store) error) error {
 	return fn(s)
 }
 
-func hook(s *registry.Store, args []string, in io.Reader, now time.Time) error {
+func hook(ctx context.Context, c config, s *registry.Store, args []string, in io.Reader, now time.Time) error {
 	if len(args) != 2 || !validID(args[0]) {
 		return errors.New("expected agent and event")
 	}
 	var body struct {
-		Session string `json:"session_id"`
+		Session string          `json:"session_id"`
+		CWD     json.RawMessage `json:"cwd"`
 	}
-	if err := json.NewDecoder(io.LimitReader(in, 4<<20)).Decode(&body); err != nil || !validID(body.Session) {
+	const limit = 4 << 20
+	b, err := io.ReadAll(io.LimitReader(in, limit+1))
+	if err != nil || len(b) > limit || json.Unmarshal(b, &body) != nil || !validID(body.Session) {
 		return errors.New("missing session_id")
 	}
 	session := args[0] + ":" + body.Session
 	switch args[1] {
 	case "SessionStart", "UserPromptSubmit", "Stop":
-		return s.Renew(session, now, now.Add(time.Hour))
+		err = s.Renew(session, now, now.Add(time.Hour))
 	case "SessionEnd":
-		return s.Finish(session, true, now)
+		err = finish(ctx, c, s, session, true, now)
 	default:
 		return errors.New("unknown hook event")
 	}
+	if err != nil {
+		return err
+	}
+	var cwd string
+	if json.Unmarshal(body.CWD, &cwd) != nil {
+		return nil
+	}
+	return hint(c, s, cwd, args[0], now)
 }
 
-func run(ctx context.Context, c config, args []string) error {
-	if len(args) < 3 || !validID(args[0]) || args[1] != "--" {
-		return errors.New("expected run TASK -- COMMAND ...")
+type application struct{ files guard.Checker }
+
+func (app application) run(ctx context.Context, c config, args []string) error {
+	f := flag.NewFlagSet("run", flag.ContinueOnError)
+	kind := f.String("kind", "scratch", "temporary directory kind")
+	agent := f.String("agent", "cli", "agent name")
+	purpose := f.String("purpose", "", "short non-sensitive purpose")
+	if err := f.Parse(args); err != nil {
+		return err
+	}
+	args = f.Args()
+	if len(args) < 3 || !validID(args[0]) || args[1] != "--" || !validID(*agent) ||
+		!slices.Contains([]string{"scratch", "test", "review", "build", "cache", "go-module"}, *kind) {
+		return errors.New("expected run [--kind scratch|test|review|build|cache|go-module] [--agent NAME] TASK -- COMMAND ...")
 	}
 	session, err := randomID()
 	if err != nil {
@@ -184,13 +227,16 @@ func run(ctx context.Context, c config, args []string) error {
 	if err != nil {
 		return err
 	}
-	err = withStore(c, func(s *registry.Store) error {
+	err = withRegistration(c, func(s *registry.Store) error {
 		id, e := guard.Identity(tmp)
 		if e != nil {
 			return e
 		}
 		now := time.Now().UTC()
-		return s.Put(model.Resource{ID: session, Task: args[0], Session: session, Agent: "cli", Path: tmp, Kind: "scratch", Identity: id, Created: now, LastUsed: now, LeaseUntil: now.Add(time.Hour)})
+		if err := s.Hint(tmp, id, *agent, "cli", now); err != nil {
+			return err
+		}
+		return s.Put(model.Resource{ID: session, Task: args[0], Session: session, Agent: *agent, Path: tmp, Kind: *kind, Purpose: *purpose, Identity: id, Created: now, LastUsed: now, LeaseUntil: now.Add(time.Hour)})
 	})
 	if err != nil {
 		os.Remove(tmp)
@@ -203,19 +249,19 @@ func run(ctx context.Context, c config, args []string) error {
 	cmd.Stdin = os.Stdin
 	result := cmd.Run()
 	err = withStore(c, func(s *registry.Store) error {
-		now := time.Now().UTC()
-		if e := s.Finish(session, result != nil, now); e != nil {
-			return e
-		}
-		if c.automatic(now) {
-			return collect(ctx, c, s, "collect", true, session)
-		}
-		return nil
+		return finish(context.WithoutCancel(ctx), c, s, session, result != nil, time.Now().UTC())
 	})
+	if err == nil && c.automatic(time.Now()) {
+		err = app.collect(ctx, c, "collect", true, session, true)
+	}
 	return errors.Join(result, err)
 }
 
 func execute(ctx context.Context, c config, args []string) error {
+	return application{}.execute(ctx, c, args)
+}
+
+func (app application) execute(ctx context.Context, c config, args []string) error {
 	if len(args) == 0 || args[0] == "help" || args[0] == "--help" {
 		fmt.Println(help)
 		return nil
@@ -244,23 +290,58 @@ func execute(ctx context.Context, c config, args []string) error {
 	}
 	switch op {
 	case "run":
-		return run(ctx, c, a)
+		return app.run(ctx, c, a)
+	case "register":
+		return withRegistration(c, func(s *registry.Store) error {
+			return register(ctx, c, s, a, time.Now().UTC(), nil)
+		})
+	case "sync":
+		return syncCommand(ctx, c, a)
+	case "inventory":
+		return inventoryCommand(ctx, c, a)
+	case "report":
+		if len(a) == 0 {
+			return report(ctx, c, os.Stdout)
+		}
 	case "audit":
 		if len(a) == 0 {
-			return snapshot(ctx, c)
+			return auditCommand(ctx, c)
 		}
 	case "tick":
 		if len(a) == 1 && a[0] == "audit" {
-			return snapshot(ctx, c)
+			return auditCommand(ctx, c)
 		}
+		if len(a) == 1 && (a[0] == "merges" || a[0] == "collect") {
+			if err := refresh(ctx, c, a[0], defaultLimit, false); err != nil {
+				return err
+			}
+		}
+		if len(a) == 1 && (a[0] == "watchdog" || a[0] == "merges" || a[0] == "collect") {
+			return app.collect(ctx, c, a[0], c.automatic(time.Now()), "", true)
+		}
+	case "after-merge", "collect":
+		if len(a) == 0 || len(a) == 1 && a[0] == "--apply" {
+			if op == "after-merge" {
+				if err := refresh(ctx, c, "merges", defaultLimit, false); err != nil {
+					return err
+				}
+				op = "merges"
+			}
+			return app.collect(ctx, c, op, len(a) == 1, "", false)
+		}
+	case "enable-rattle":
+		// Policy activation cannot race an in-flight cleanup pass.
+		l, err := lock(c.state, "cleanup")
+		if err != nil {
+			return err
+		}
+		defer l.Close()
 	case "clone":
 		if len(a) == 2 {
 			return reuse.Clone(a[0], a[1])
 		}
 	case "worktree":
-		if len(a) == 4 {
-			return reuse.Worktree(ctx, a[0], a[1], a[2], a[3])
-		}
+		return createWorktree(ctx, c, a)
 	case "venv":
 		if len(a) == 2 {
 			path, err := reuse.Venv(ctx, filepath.Join(c.state, "venvs"), a[0], a[1])
@@ -287,10 +368,14 @@ func execute(ctx context.Context, c config, args []string) error {
 		switch op {
 		case "enable-rattle", "check-rattle":
 			return rattleCommand(ctx, c, s, op, a, policy.VerifyForInstall, os.Stdout)
-		case "register":
-			return register(c, s, a, now)
+		case "link":
+			return link(ctx, c, s, a, now)
+		case "touch":
+			if len(a) == 1 && validID(a[0]) {
+				return touch(c, s, a[0], now)
+			}
 		case "hook":
-			return hook(s, a, os.Stdin, now)
+			return hook(ctx, c, s, a, os.Stdin, now)
 		case "start", "renew", "finish", "complete":
 			failed := op == "finish" && len(a) == 2 && a[0] == "--failed"
 			if failed {
@@ -303,20 +388,9 @@ func execute(ctx context.Context, c config, args []string) error {
 			case "complete":
 				return s.Complete(a[0], now)
 			case "finish":
-				return s.Finish(a[0], failed, now)
+				return finish(ctx, c, s, a[0], failed, now)
 			default:
 				return s.Renew(a[0], now, now.Add(time.Hour))
-			}
-		case "tick":
-			if len(a) == 1 && (a[0] == "watchdog" || a[0] == "merges" || a[0] == "collect") {
-				return collect(ctx, c, s, a[0], c.automatic(now), "")
-			}
-		case "after-merge", "collect":
-			if len(a) == 0 || len(a) == 1 && a[0] == "--apply" {
-				if op == "after-merge" {
-					op = "merges"
-				}
-				return collect(ctx, c, s, op, len(a) == 1, "")
 			}
 		case "doctor", "status":
 			if len(a) > 0 {
@@ -330,7 +404,15 @@ func execute(ctx context.Context, c config, args []string) error {
 			if err != nil {
 				return err
 			}
-			fmt.Printf("free=%.1f GiB resources=%d automatic=%t report=%s\n", float64(free)/gib, len(rows), c.automatic(now), c.report())
+			summary, err := s.Summary()
+			if err != nil {
+				return err
+			}
+			n, err := s.ObservationCount()
+			if err != nil {
+				return err
+			}
+			fmt.Printf("free=%.1f GiB resources=%d observed=%d pending=%d automatic=%t report=%s\n", float64(free)/gib, len(rows), n, len(summary.Pending), c.automatic(now), c.report())
 			if op == "doctor" {
 				for _, b := range []string{"git", "docker", "bb", "python3", "launchctl"} {
 					_, err := exec.LookPath(b)
