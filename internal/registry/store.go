@@ -1,8 +1,9 @@
 // Package registry persists exclusive resource ownership and lifecycle events.
-// Callers hold the application lock across verification and external operations.
+// Collectors use a dedicated lock and reserve individual resources before removal.
 package registry
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -54,7 +55,9 @@ func Open(path string) (*Store, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	_, err = db.Exec(`
+	s := &Store{db: db}
+	err = s.write(func(tx *sql.Tx) error {
+		_, err := tx.Exec(`
  CREATE TABLE IF NOT EXISTS resources (id TEXT PRIMARY KEY, data BLOB NOT NULL);
  CREATE TABLE IF NOT EXISTS native_policy (
  slot INTEGER PRIMARY KEY CHECK(slot=1), digest BLOB NOT NULL, image BLOB NOT NULL
@@ -62,12 +65,14 @@ func Open(path string) (*Store, error) {
  CREATE TABLE IF NOT EXISTS journal (
  seq INTEGER PRIMARY KEY, resource TEXT NOT NULL, action TEXT NOT NULL,
  reason TEXT NOT NULL, recorded TEXT NOT NULL
- );`)
+ );` + observationSchema + outcomeSchema)
+		return err
+	})
 	if err != nil {
 		db.Close()
 		return nil, err
 	}
-	return &Store{db: db}, nil
+	return s, nil
 }
 
 func checkPrivate(path string, dir bool) error {
@@ -87,12 +92,19 @@ func checkPrivate(path string, dir bool) error {
 func (s *Store) Close() error { return s.db.Close() }
 
 func (s *Store) write(fn func(*sql.Tx) error) error {
-	tx, err := s.db.Begin()
+	return s.writeContext(context.Background(), fn)
+}
+
+func (s *Store) writeContext(ctx context.Context, fn func(*sql.Tx) error) error {
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 	if err = fn(tx); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -134,6 +146,10 @@ func list(q interface {
 }
 
 func valid(r model.Resource) bool {
+	if r.AutoMerge && ((r.Kind != "worktree" && r.Kind != "task-worktree") || r.MergeURL != "" ||
+		r.Target == "" || r.Branch == "" || r.Origin == "" || (r.Finished.IsZero() != (r.SHA == ""))) {
+		return false
+	}
 	for _, v := range []string{r.ID, r.Task, r.Agent, r.Session, r.Kind, r.Path, r.Identity} {
 		if strings.TrimSpace(v) == "" || strings.ContainsRune(v, 0) || !utf8.ValidString(v) {
 			return false
@@ -203,6 +219,14 @@ func (s *Store) Put(r model.Resource) error {
 			if old.Session == r.Session && (old.Agent != r.Agent || !old.Finished.IsZero()) {
 				return errors.New("session is closed or belongs to another agent")
 			}
+			if old.Kind == "task-worktree" && old.Task == r.Task {
+				if err := checkPending(tx, old.ID); err != nil {
+					return err
+				}
+			}
+		}
+		if err := checkPending(tx, r.ID); err != nil {
+			return err
 		}
 		data, err := json.Marshal(r)
 		if err != nil {
@@ -226,6 +250,9 @@ func (s *Store) update(change func(*model.Resource) error) error {
 			}
 			if old == r {
 				continue
+			}
+			if err := checkPending(tx, r.ID); err != nil {
+				return err
 			}
 			data, err := json.Marshal(r)
 			if err != nil {
@@ -264,6 +291,12 @@ func (s *Store) Renew(session string, now, until time.Time) error {
 
 // Finish releases the session's leases once, preserving the first outcome.
 func (s *Store) Finish(session string, failed bool, now time.Time) error {
+	return s.FinishWithHeads(session, failed, now, nil)
+}
+
+// FinishWithHeads pins the final source revisions and releases all leases in
+// one transaction. A repeated finish can never bless a subsequent revision.
+func (s *Store) FinishWithHeads(session string, failed bool, now time.Time, heads map[string]model.Observation) error {
 	if session == "" || now.IsZero() {
 		return errors.New("invalid session finish")
 	}
@@ -274,11 +307,45 @@ func (s *Store) Finish(session string, failed bool, now time.Time) error {
 		if now.Before(r.LastUsed) || now.Before(r.Created) {
 			return errors.New("stale session finish")
 		}
+		if r.AutoMerge {
+			o := heads[r.ID]
+			if o.Stale || o.Identity != r.Identity || o.Path != r.Path || o.Origin != r.Origin ||
+				o.Branch != r.Branch || o.SHA == "" || o.Kind != "worktree" {
+				return errors.New("cannot confirm the final worktree revision")
+			}
+			r.SHA = o.SHA
+		}
+		if r.Kind == "cache" || r.Kind == "go-module" {
+			r.LastUsed = now.UTC()
+		}
 		r.Finished = now.UTC()
 		r.Failed = failed
 		r.LeaseUntil = time.Time{}
 		return nil
 	})
+}
+
+// MarkUsed postpones expiry of an existing cache. No ownership or session
+// state changes. The caller must verify that the same local object remains.
+func (s *Store) MarkUsed(id, identity string, now time.Time) error {
+	found := false
+	err := s.update(func(r *model.Resource) error {
+		if r.ID != id {
+			return nil
+		}
+		if r.Identity != identity || (r.Kind != "cache" && r.Kind != "go-module") || now.IsZero() || now.Before(r.Created) {
+			return errors.New("cannot verify registered cache")
+		}
+		found = true
+		if now.After(r.LastUsed) {
+			r.LastUsed = now.UTC()
+		}
+		return nil
+	})
+	if err == nil && !found {
+		return errors.New("no matching cache")
+	}
+	return err
 }
 
 // Complete records task completion independently of session activity.
@@ -303,15 +370,25 @@ func (s *Store) Forget(id string) error {
 // Record appends a sanitized decision supplied by the caller and retains the
 // most recent journalLimit decisions in insertion order.
 func (s *Store) Record(id, action, reason string, now time.Time) error {
-	if len(id) > 1024 || action == "" || len(action) > 128 || len(reason) > 4096 || now.IsZero() {
-		return errors.New("invalid journal entry")
-	}
 	return s.write(func(tx *sql.Tx) error {
-		_, err := tx.Exec("INSERT INTO journal(resource,action,reason,recorded) VALUES(?,?,?,?)", id, action, reason, now.UTC().Format(time.RFC3339Nano))
-		if err != nil {
-			return err
-		}
-		_, err = tx.Exec("DELETE FROM journal WHERE seq <= (SELECT seq FROM journal ORDER BY seq DESC LIMIT 1 OFFSET ?)", journalLimit)
+		_, err := appendJournal(tx, id, action, reason, now)
 		return err
 	})
+}
+
+func appendJournal(tx *sql.Tx, id, action, reason string, now time.Time) (int64, error) {
+	if len(id) > 1024 || action == "" || len(action) > 128 || len(reason) > 4096 || now.IsZero() {
+		return 0, errors.New("invalid journal entry")
+	}
+	result, err := tx.Exec("INSERT INTO journal(resource,action,reason,recorded) VALUES(?,?,?,?)", id, action, reason, now.UTC().Format(time.RFC3339Nano))
+	if err != nil {
+		return 0, err
+	}
+	seq, err := result.LastInsertId()
+	if err != nil {
+		return 0, err
+	}
+	// Journal sequence numbers are contiguous under normal retention.
+	_, err = tx.Exec("DELETE FROM journal WHERE seq <= ?", seq-journalLimit)
+	return seq, err
 }
