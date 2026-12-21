@@ -48,7 +48,29 @@ func source(origin, host string) string {
 	return ""
 }
 
-func get(ctx context.Context, endpoint, header, token string, dst any) error {
+// TrustedOrigin accepts only conventional clone URLs on explicitly listed hosts.
+func TrustedOrigin(origin string, hosts map[string]string) bool {
+	for host := range hosts {
+		if hostPattern.MatchString(host) && !strings.Contains(host, "..") && source(origin, host) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// Provider rechecks the caller's authorization before each HTTP request,
+// including pagination and follow-up project checks. A nil callback uses
+// the supplied static allowlist.
+type Provider struct{ Authorize func() error }
+
+func (p Provider) allowed() error {
+	if p.Authorize != nil {
+		return p.Authorize()
+	}
+	return nil
+}
+
+func (p Provider) get(ctx context.Context, endpoint, header, token string, dst any) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return errRemote
@@ -59,6 +81,9 @@ func get(ctx context.Context, endpoint, header, token string, dst any) error {
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Cache-Control", "no-cache")
 	client := http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	if err := p.allowed(); err != nil {
+		return err
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return errRemote
@@ -75,7 +100,7 @@ func get(ctx context.Context, endpoint, header, token string, dst any) error {
 	return nil
 }
 
-func merged(ctx context.Context, r model.Resource, hosts map[string]string) error {
+func (p Provider) merged(ctx context.Context, r model.Resource, hosts map[string]string) error {
 	u, err := url.Parse(r.MergeURL)
 	if err != nil || !hostPattern.MatchString(u.Host) || r.MergeURL != "https://"+u.Host+u.Path {
 		return errors.New("invalid merge URL")
@@ -113,7 +138,7 @@ func merged(ctx context.Context, r model.Resource, hosts map[string]string) erro
 		if token != "" {
 			token = "Bearer " + token
 		}
-		if err := get(ctx, "https://api.github.com/repos/"+path+"/pulls/"+id, "Authorization", token, &pr); err != nil {
+		if err := p.get(ctx, "https://api.github.com/repos/"+path+"/pulls/"+id, "Authorization", token, &pr); err != nil {
 			return err
 		}
 		if !pr.Merged || pr.Number != n || pr.Head.Repo.FullName != src || pr.Base.Repo.FullName != path || pr.Head.Ref != r.Branch || pr.Base.Ref != r.Target || pr.Head.SHA != r.SHA {
@@ -133,7 +158,7 @@ func merged(ctx context.Context, r model.Resource, hosts map[string]string) erro
 			Head string `json:"head_sha"`
 		} `json:"diff_refs"`
 	}
-	if err := get(ctx, api+url.PathEscape(path)+"/merge_requests/"+id, "PRIVATE-TOKEN", token, &mr); err != nil {
+	if err := p.get(ctx, api+url.PathEscape(path)+"/merge_requests/"+id, "PRIVATE-TOKEN", token, &mr); err != nil {
 		return err
 	}
 	if mr.State != "merged" || mr.IID != n || mr.Source != r.Branch || mr.Target != r.Target || mr.SHA != r.SHA || (mr.DiffRefs.Head != "" && mr.DiffRefs.Head != r.SHA) || mr.SourceID <= 0 || mr.TargetID <= 0 {
@@ -149,7 +174,7 @@ func merged(ctx context.Context, r model.Resource, hosts map[string]string) erro
 		ID   int
 		Path string `json:"path_with_namespace"`
 	}
-	if err := get(ctx, api+strconv.Itoa(mr.SourceID), "PRIVATE-TOKEN", token, &project); err != nil {
+	if err := p.get(ctx, api+strconv.Itoa(mr.SourceID), "PRIVATE-TOKEN", token, &project); err != nil {
 		return err
 	}
 	if project.ID != mr.SourceID || project.Path != src {
