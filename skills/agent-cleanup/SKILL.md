@@ -18,13 +18,24 @@ deletion, widen roots or authorize a new host on someone else's behalf.
 - Run `agent-cleanup start "$session"` and use
   `agent-cleanup renew "$session"` while active. A stopped turn leaves the session open.
 - Prefer reading individual remote files or `git show` for comparisons.
-  For changes use `agent-cleanup worktree "$repo" "$dest" "$branch" "$base"`
-  with an existing trusted clone. Never overwrite a checkout.
+  Use a linked checkout from a trusted clone for changes. When the machine
+  has request discovery enabled and the destination is disposable under
+  an approved managed worktree root, register it at creation.
+
+```sh
+agent-cleanup worktree --agent "$agent" --task "$task" --session "$session" \
+  --target "$target" "$repo" "$dest" "$branch" "$base"
+```
+
+- Otherwise use `agent-cleanup worktree --agent "$agent" "$repo" "$dest" "$branch" "$base"`.
+  Never overwrite a checkout. If registration fails after creation, inspect
+  the directory and `agent-cleanup status` before retrying.
 - Use `agent-cleanup venv python3 "$lock"` to obtain a verified environment.
   Run its Python with `-B`. Keep shared environments immutable.
 - For temporary test output, wrap the command with
-  `agent-cleanup run "$task" -- command arg`. This registers and releases
-  its own TMPDIR. Put final results outside the temporary directory.
+  `agent-cleanup run --agent "$agent" --kind test "$task" -- command arg`.
+  The wrapper tracks only its private TMPDIR. Use `build`, `review`, `cache`
+  or `go-module` for other disposable jobs. Store final results elsewhere.
 - For a dedicated disposable directory run the following with an absolute
   path below an approved root. Use only resources created for this job.
 
@@ -35,6 +46,8 @@ agent-cleanup register --task "$task" --session "$session" --agent "$agent" \
 
 Never register a user directory, source clone, shared cache or thread.
 Use separate registrations for independent logs, builds and caches.
+On reuse, run `agent-cleanup touch "$id"` for an existing registered cache
+or module. Scans never count as use.
 Do not create private copies of large dependency caches. Limit output and
 retain only enough information to reproduce failures.
 
@@ -42,8 +55,11 @@ retain only enough information to reproduce failures.
 
 Tear down temporary services in a finally block or use ephemeral containers.
 For Docker ownership labels and restrictions see docs/resources.md.
-Leave services used by others running. Register a linked checkout after its
-final push with the approved URL and target branch.
+Leave services used by others running. After opening a request, run
+`agent-cleanup sync --worktrees-only` and check `agent-cleanup inventory --kind worktree`.
+Inventory and observed activity never grant ownership. For a disposable
+checkout you created but have not yet registered, use the approved
+request URL and target after the final push.
 
 ```sh
 agent-cleanup register --task "$task" --session "$session" --agent "$agent" \
@@ -51,10 +67,13 @@ agent-cleanup register --task "$task" --session "$session" --agent "$agent" \
 ```
 
 Use `task-worktree` for the last dependency and release it only after the
-whole task is complete. Verify results are stored elsewhere. Use
+whole task is complete. Verify results are stored elsewhere. Automatic
+worktree registration pins HEAD when the session finishes. Use
 `agent-cleanup finish "$session"` or `agent-cleanup finish --failed "$session"`
 when the entire session has ended. Use `agent-cleanup complete "$task"`
-only when all consumers are done. Run `agent-cleanup collect` to preview.
+only when all consumers are done. Run `agent-cleanup after-merge` to refresh
+the merge checks and `agent-cleanup collect` to preview all registrations.
+Check `agent-cleanup report` for pending attempts and reasons for keeping data.
 
 Respect policy refusals. Never force a removal, prune shared stores, edit the
 registry by hand or delete BB threads. Do not send reports, credentials or
