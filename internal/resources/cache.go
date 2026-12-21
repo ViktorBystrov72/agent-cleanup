@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ViktorBystrov72/agent-cleanup/internal/guard"
 	"github.com/ViktorBystrov72/agent-cleanup/internal/model"
 )
 
@@ -29,7 +30,7 @@ func CacheEligible(r model.Resource, now time.Time, pressure bool) error {
 	if r.Kind != "cache" && r.Kind != "go-module" {
 		return errors.New("unsupported cache kind")
 	}
-	if r.Shared || r.Finished.IsZero() || r.Finished.After(now) || r.LeaseUntil.After(now) {
+	if r.Shared || r.Finished.Unix() <= 0 || r.Finished.After(now) || r.LeaseUntil.After(now) {
 		return errors.New("cache shared or session still active")
 	}
 	if r.LastUsed.Unix() <= 0 {
@@ -38,44 +39,125 @@ func CacheEligible(r model.Resource, now time.Time, pressure bool) error {
 	if !filepath.IsAbs(r.Path) || filepath.Clean(r.Path) != r.Path || r.Path == "/" || toolchain(r.Path) || toolchain(r.Purpose) {
 		return errors.New("unsafe cache path or protected toolchain")
 	}
+	cutoff := retentionCutoff(r, now)
+	if r.LastUsed.After(cutoff) {
+		return errRecent
+	}
+	id, err := guard.Identity(r.Path)
+	if err != nil || r.Identity != "" && id != r.Identity {
+		return errCacheIdentity
+	}
+	parent, err := os.OpenRoot(filepath.Dir(r.Path))
+	if err != nil {
+		return errCacheTraversal
+	}
+	defer parent.Close()
+	info, err := parent.Stat(".")
+	if err != nil {
+		return errCacheTraversal
+	}
+	dev := uint64(info.Sys().(*syscall.Stat_t).Dev)
+	return checkCache(parent, filepath.Base(r.Path), id, dev, cutoff)
+}
+
+var (
+	errRecent         = errors.New("cache used within retention period")
+	errCacheIdentity  = errors.New("cache identity unverified")
+	errCacheTraversal = errors.New("cache traversal failed")
+	errCacheDevice    = errors.New("cache crosses a filesystem boundary")
+)
+
+// Check the device before opening each directory, including the cache root.
+// Guard separately checks the mount table for same-device bind mounts.
+func checkCache(parent *os.Root, name, id string, dev uint64, cutoff time.Time) error {
+	if toolchain(name) || strings.EqualFold(name, ".bb") || strings.EqualFold(name, ".git") {
+		return errors.New("protected cache entry")
+	}
+	info, err := parent.Lstat(name)
+	if err != nil || (!info.IsDir() && !info.Mode().IsRegular()) {
+		return errors.New("unsafe or unreadable cache entry")
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || id != "" && fmt.Sprintf("%d:%d", uint64(st.Dev), st.Ino) != id {
+		return errCacheIdentity
+	}
+	if uint64(st.Dev) != dev {
+		return errCacheDevice
+	}
+	if err := cacheTimes(info, cutoff); err != nil || !info.IsDir() {
+		return err
+	}
+	dir, err := parent.OpenRoot(name)
+	if err != nil {
+		return errCacheTraversal
+	}
+	defer dir.Close()
+	opened, err := dir.Stat(".")
+	if err != nil || !os.SameFile(info, opened) {
+		return errCacheIdentity
+	}
+	entries, err := fs.ReadDir(dir.FS(), ".")
+	if err != nil {
+		return errCacheTraversal
+	}
+	for _, entry := range entries {
+		if err := checkCache(dir, entry.Name(), "", dev, cutoff); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func retentionCutoff(r model.Resource, now time.Time) time.Time {
 	age := 72 * time.Hour
 	if r.Kind == "cache" && (r.Purpose == "build-cache" || filepath.Base(r.Path) == "go-build" || filepath.Base(r.Path) == "build-cache") {
 		age = 24 * time.Hour
 	}
-	cutoff := now.Add(-age)
-	recent := errors.New("cache used within retention period")
-	if r.LastUsed.After(cutoff) {
-		return recent
+	return now.Add(-age)
+}
+
+// CacheValidator rechecks evidence of recent use in each guarded scan,
+// including the last file stat immediately before unlink.
+func CacheValidator(r model.Resource, now time.Time) func(os.FileInfo) error {
+	if r.Kind != "cache" && r.Kind != "go-module" {
+		return nil
 	}
-	return filepath.WalkDir(r.Path, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return errors.New("cache traversal failed")
-		}
-		if toolchain(d.Name()) {
+	cutoff := retentionCutoff(r, now)
+	return func(info os.FileInfo) error {
+		if toolchain(info.Name()) {
 			return errors.New("protected toolchain in cache")
 		}
-		info, err := d.Info()
-		if err != nil || (!info.IsDir() && !info.Mode().IsRegular()) {
-			return errors.New("unsafe or unreadable cache entry")
+		return cacheTimes(info, cutoff)
+	}
+}
+
+func cacheTimes(info os.FileInfo, cutoff time.Time) error {
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return errCacheIdentity
+	}
+	if info.ModTime().Unix() <= 0 {
+		return errors.New("unknown cache modification time")
+	}
+	if info.ModTime().After(cutoff) {
+		return errRecent
+	}
+	// Directory reads during inventory can advance atime. Only regular
+	// files provide additional evidence of access.
+	if !info.IsDir() {
+		if st.Nlink != 1 {
+			return errors.New("shared cache file")
 		}
-		st, ok := info.Sys().(*syscall.Stat_t)
-		if !ok || (path == r.Path && r.Identity != "" && fmt.Sprintf("%d:%d", st.Dev, st.Ino) != r.Identity) {
-			return errors.New("cache identity unverified")
+		atime := accessTime(st)
+		if atime.Unix() <= 0 {
+			return errors.New("unknown cache access time")
 		}
-		if info.ModTime().After(cutoff) {
-			return recent
-		}
-		// Reading a directory during a scan can itself advance its atime.
-		if !info.IsDir() {
-			if st.Nlink != 1 {
-				return errors.New("shared cache file")
-			}
-			if accessTime(st).After(cutoff) {
-				return recent
-			}
+		if atime.After(cutoff) {
+			return errRecent
 		}
 		return nil
-	})
+	}
+	return nil
 }
 
 const gib = 1 << 30
