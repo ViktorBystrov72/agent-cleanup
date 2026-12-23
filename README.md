@@ -6,8 +6,10 @@ registry records ownership and cleanup decisions. The daily disk report
 shows space usage, including BB threads.
 
 **Default mode is preview.** Inventory scans never authorize deletion.
-Cleanup only removes registered objects after their owners finish. It never
-deletes branches or BB threads or runs a global Docker prune. Registration
+Cleanup checks registered objects after their owners finish. An optional
+macOS rule can also trim verified Go build caches in idle BB threads.
+The CLI never deletes branches or BB threads or runs a global Docker prune.
+Registration
 allows removal of the entire named object, including future contents. Keep
 user files, credentials and final deliverables outside managed roots.
 
@@ -164,7 +166,9 @@ and 0700 on both directories. Edit the generated file locally.
 | inventory | Optional list of read-only scan roots with a path, kind and optional task pattern. |
 | discover_requests | Enable request lookup for observed worktrees on trusted hosts. Off by default. |
 | bb_host_id | Optional verified local host ID for matching BB environment metadata to observed paths. |
-| bb_home | Read-only BB data directory. The default BB directory stays protected too. |
+| bb_home | BB data directory for reporting. BB storage cannot be a managed root. |
+| bb_go_cache_trim | Opt in to [verified Go cache trimming](docs/scheduling.md#idle-bb-go-build-caches) on macOS. Off by default. |
+| pressure_alerts | Enable local macOS notifications and prompt guidance for installed hooks below 70 GiB. Off by default. |
 | bb_node_dir | Optional absolute directory containing Node.js for the BB CLI when launchd lacks your shell PATH. Only the BB child receives this addition. |
 | hosts | Exact trusted hostnames. Each maps to an env key and optional file path for that key. |
 | allow_disposable_notes | Disabled by default |
@@ -200,6 +204,12 @@ The first full preview starts a 72-hour trial. Automatic removal requires
 both elapsed trial time and an explicit `apply_after`. Watch starts below
 100 GiB and checks caches. Below 70 GiB all finished resources are checked.
 Below 40 GiB the tier is emergency. No threshold overrides any safety check.
+
+Check `agent-cleanup doctor` for current pressure and coverage. The watchdog
+replaces `~/.local/share/agent-cleanup/pressure.json` after each pass.
+Observed files alone give the collector no authority to reclaim space.
+Use `agent-cleanup bb-cache-plan` on macOS to inspect the separate Go cache
+rule without deleting files. A free-space threshold cannot guarantee a reserve.
 
 ## Disk report and safety limits
 
