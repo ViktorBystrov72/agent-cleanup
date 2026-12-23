@@ -212,29 +212,35 @@ func (s *Store) Put(r model.Resource) error {
 				return errors.New("resource association is immutable")
 			}
 		}
-		for _, old := range all {
-			if overlaps(old, r) {
-				return errors.New("resource overlaps an existing registration")
-			}
-			if old.Session == r.Session && (old.Agent != r.Agent || !old.Finished.IsZero()) {
-				return errors.New("session is closed or belongs to another agent")
-			}
-			if old.Kind == "task-worktree" && old.Task == r.Task {
-				if err := checkPending(tx, old.ID); err != nil {
-					return err
-				}
-			}
-		}
-		if err := checkPending(tx, r.ID); err != nil {
-			return err
-		}
-		data, err := json.Marshal(r)
-		if err != nil {
-			return err
-		}
-		_, err = tx.Exec("INSERT INTO resources(id,data) VALUES(?,?)", r.ID, data)
+		_, err = insertResource(tx, all, r)
 		return err
 	})
+}
+
+// insertResource requires a new ID. Only Put accepts an idempotent replay.
+func insertResource(tx *sql.Tx, all []model.Resource, r model.Resource) ([]byte, error) {
+	for _, old := range all {
+		if overlaps(old, r) {
+			return nil, errors.New("resource overlaps an existing registration")
+		}
+		if old.Session == r.Session && (old.Agent != r.Agent || !old.Finished.IsZero()) {
+			return nil, errors.New("session is closed or belongs to another agent")
+		}
+		if old.Kind == "task-worktree" && old.Task == r.Task {
+			if err := checkPending(tx, old.ID); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if err := checkPending(tx, r.ID); err != nil {
+		return nil, err
+	}
+	data, err := json.Marshal(r)
+	if err != nil {
+		return nil, err
+	}
+	_, err = tx.Exec("INSERT INTO resources(id,data) VALUES(?,?)", r.ID, data)
+	return data, err
 }
 
 func (s *Store) update(change func(*model.Resource) error) error {
