@@ -19,6 +19,7 @@ type usage [5]int64
 func (u usage) total() int64 { return u[0] + u[1] + u[2] + u[3] + u[4] }
 
 type diskScan struct {
+	age                     ageScan
 	roots                   map[string]map[string]int64
 	usage                   map[string]usage
 	childIDs                map[string]string
@@ -65,7 +66,16 @@ func within(path, root string) bool {
 // Walk each subtree once even when a requested root contains both BB stores.
 // Root and BB totals are separate views of the same allocated blocks.
 func scan(ctx context.Context, home string, roots []string, threads map[string]thread) (diskScan, error) {
-	d := diskScan{roots: make(map[string]map[string]int64), usage: make(map[string]usage), childIDs: make(map[string]string)}
+	return scanWithAge(ctx, home, roots, threads, newAgeScan(home))
+}
+
+func scanWithAge(ctx context.Context, home string, roots []string, threads map[string]thread, age ageScan) (diskScan, error) {
+	d := diskScan{
+		age:      age,
+		roots:    make(map[string]map[string]int64),
+		usage:    make(map[string]usage),
+		childIDs: make(map[string]string),
+	}
 	stores := bbStores(home)
 	paths := []string{}
 	for index, root := range append(slices.Clone(roots), stores...) {
@@ -125,6 +135,9 @@ func scan(ctx context.Context, home string, roots []string, threads map[string]t
 			}
 			if err != nil {
 				d.invalidate(path)
+				if within(path, stores[0]) || within(stores[0], path) {
+					d.age.incomplete = true
+				}
 				if os.IsNotExist(err) && path != base {
 					// Concurrent jobs can release files during a long scan.
 					return nil
@@ -163,6 +176,12 @@ func scan(ctx context.Context, home string, roots []string, threads map[string]t
 			for i, store := range stores {
 				if path == store {
 					seenStores[store] = info.IsDir()
+					if i == 0 {
+						d.age.device = key.dev
+						if d.age.mounts[path] {
+							d.age.incomplete = true
+						}
+					}
 					continue
 				}
 				rel, ok := strings.CutPrefix(path, store+"/")
@@ -172,6 +191,11 @@ func scan(ctx context.Context, home string, roots []string, threads map[string]t
 				id, rest, nested := strings.Cut(rel, "/")
 				if !nested && !info.IsDir() {
 					continue
+				}
+				if i == 0 {
+					if t, ok := threads[id]; ok && t.DeletedAt == nil {
+						d.age.observe(path, rel, id, info, stat)
+					}
 				}
 				cat := category(rest)
 				if !nested {
