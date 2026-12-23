@@ -218,6 +218,7 @@ func Write(ctx context.Context, opts Options) error {
 		}
 	}
 	fmt.Fprintf(&b, "Allocated bytes: %d\n", unmatched)
+	disk.writeAge(&b, threads, complete)
 	return publish(ctx, path, b.Bytes())
 }
 
