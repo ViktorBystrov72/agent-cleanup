@@ -289,6 +289,9 @@ func (app application) collect(ctx context.Context, c config, mode string, apply
 	if !apply && mode == "collect" && session == "" {
 		return c.beginTrial(now)
 	}
+	if mode == "watchdog" && scheduled && apply && c.BBGoCacheTrim && free < 70*gib {
+		return app.bbPass(c, s, verified).scan(ctx, true)
+	}
 	return nil
 }
 
@@ -374,7 +377,7 @@ func (r *removal) ready(ctx context.Context) error {
 	if err := r.verify(); err != nil {
 		return err
 	}
-	if !dockerKind(r.original.Kind) {
+	if !r.measurable && !dockerKind(r.original.Kind) {
 		r.sample()
 	}
 	return ctx.Err()
