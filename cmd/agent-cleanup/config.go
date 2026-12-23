@@ -33,6 +33,8 @@ type config struct {
 	BBHost            string                `json:"bb_host_id,omitempty"`
 	Inventory         []inventory.Root      `json:"inventory,omitempty"`
 	DiscoverRequests  bool                  `json:"discover_requests,omitempty"`
+	PressureAlerts    bool                  `json:"pressure_alerts,omitempty"`
+	BBGoCacheTrim     bool                  `json:"bb_go_cache_trim,omitempty"`
 	home, state, file string
 }
 
