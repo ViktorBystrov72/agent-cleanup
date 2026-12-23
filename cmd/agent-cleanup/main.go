@@ -30,6 +30,7 @@ import (
 const help = `agent-cleanup — track disposable resources and verify ownership before deletion
 
   init | doctor | status | audit | report
+  bb-cache-plan                    inspect idle BB Go caches without trimming
   sync [--local-only] [--worktrees-only] [--limit N]
                                    refresh configured inventory without cleaning
   inventory [--kind KIND] [--json] inspect observed objects
@@ -166,6 +167,10 @@ func withStore(c config, fn func(*registry.Store) error) error {
 }
 
 func hook(ctx context.Context, c config, s *registry.Store, args []string, in io.Reader, now time.Time) error {
+	return hookWithPressure(ctx, c, s, args, in, now, space, os.Stdout)
+}
+
+func hookWithPressure(ctx context.Context, c config, s *registry.Store, args []string, in io.Reader, now time.Time, measure func(string) (uint64, error), out io.Writer) error {
 	if len(args) != 2 || !validID(args[0]) {
 		return errors.New("expected agent and event")
 	}
@@ -191,10 +196,17 @@ func hook(ctx context.Context, c config, s *registry.Store, args []string, in io
 		return err
 	}
 	var cwd string
-	if json.Unmarshal(body.CWD, &cwd) != nil {
-		return nil
+	if json.Unmarshal(body.CWD, &cwd) == nil {
+		if err := hint(c, s, cwd, args[0], now); err != nil {
+			return err
+		}
 	}
-	return hint(c, s, cwd, args[0], now)
+	if c.PressureAlerts && args[1] == "UserPromptSubmit" && (args[0] == "codex" || args[0] == "claude") {
+		if free, err := measure(c.state); err == nil {
+			return promptAdvice(c, free, out)
+		}
+	}
+	return nil
 }
 
 type application struct{ files guard.Checker }
@@ -289,6 +301,10 @@ func (app application) execute(ctx context.Context, c config, args []string) err
 		return err
 	}
 	switch op {
+	case "bb-cache-plan":
+		if len(a) == 0 {
+			return app.bbCachePlan(ctx, c)
+		}
 	case "run":
 		return app.run(ctx, c, a)
 	case "register":
@@ -316,7 +332,10 @@ func (app application) execute(ctx context.Context, c config, args []string) err
 				return err
 			}
 		}
-		if len(a) == 1 && (a[0] == "watchdog" || a[0] == "merges" || a[0] == "collect") {
+		if len(a) == 1 && a[0] == "watchdog" {
+			return app.watchdog(ctx, c)
+		}
+		if len(a) == 1 && (a[0] == "merges" || a[0] == "collect") {
 			return app.collect(ctx, c, a[0], c.automatic(time.Now()), "", true)
 		}
 	case "after-merge", "collect":
@@ -414,6 +433,12 @@ func (app application) execute(ctx context.Context, c config, args []string) err
 			}
 			fmt.Printf("free=%.1f GiB resources=%d observed=%d pending=%d automatic=%t report=%s\n", float64(free)/gib, len(rows), n, len(summary.Pending), c.automatic(now), c.report())
 			if op == "doctor" {
+				fmt.Printf("pressure=%s alerts=%t bb_go_cache_trim=%t\n", pressureTier(free), c.PressureAlerts, c.BBGoCacheTrim)
+				if len(rows) == 0 && c.BBGoCacheTrim {
+					fmt.Println("No persistent registrations. Inspect idle Go caches with agent-cleanup bb-cache-plan.")
+				} else if len(rows) == 0 {
+					fmt.Println("No registered resources. The collector cannot reclaim observed data.")
+				}
 				for _, b := range []string{"git", "docker", "bb", "python3", "launchctl"} {
 					_, err := exec.LookPath(b)
 					fmt.Printf("%s available=%t\n", b, err == nil)
