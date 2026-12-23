@@ -111,3 +111,64 @@ and hook groups. Repeat calls are safe. The profile and resource registry
 remain intact. If a managed entry has changed, inspect the reported conflict
 before retrying. On failure the installer attempts to reverse its own changes
 and reports rollback errors. Concurrent edits are preserved when detected.
+
+## Idle BB Go build caches
+
+On macOS, configure `bb_host_id` with the local BB host ID and use the
+default `~/.bb` data directory. Inspect the current candidates first.
+
+```sh
+agent-cleanup bb-cache-plan
+```
+
+The plan checks cache eligibility without registering or removing anything.
+It can show verified caches when automatic cleanup is disabled. The daily
+report estimates old files separately, including some locations outside
+the automatic rule. A size estimate grants no permission.
+
+Set `"bb_go_cache_trim": true` in the private profile to opt in. Only
+`tick watchdog` can trim these files. It requires scheduled activation,
+a completed trial, a successful policy check and less than 70 GiB free.
+The thread must be idle on this host with no updates or state changes
+for at least 24 hours, no pending interaction and no queued work.
+Missing evidence blocks the operation. A manual `collect --apply` does
+not activate this rule.
+
+Only use these names for private, reproducible Go build caches. Under
+`~/.bb/thread-storage/<thread-id>/`, the permitted locations are
+`go-build`, `go-cache`, `gocache`, `go<digits>-cache` and
+`go-local/build-cache`. Do not share them across threads. Exclude any
+shared location with `protected` before opting in. A closed consumer
+that might use a private path later cannot be detected reliably.
+
+The guard checks the cache structure, markers, ownership, links, mounts,
+recent file use and active processes. It skips group or world writable
+paths (including typical builds under umask 002), caches with extra items
+such as a fuzz directory, and recently read or modified trim markers.
+Use `bb-cache-plan` to check for skipped caches. One recent build entry protects the
+whole cache for 24 hours. Only matching Go build entries ending in
+`-a` or `-d` can be removed. The thread, directories, markers, history,
+attachments, source trees and module downloads remain outside the rule.
+The next build may take longer.
+
+The watchdog rechecks the thread and policy between batches. A consumer
+can start between checks. File removal and changes in BB are separate
+operations. An interruption can leave a partially trimmed cache. Its
+reservation stays pending in `agent-cleanup report` until inspected.
+Confirmed trims update the same totals as other removals. Temporary
+registrations disappear after success or a refusal before deletion.
+
+## Disk pressure feedback
+
+The watchdog writes one private `pressure.json` snapshot alongside
+`disk.md`. It measures free bytes after collection and records the time,
+pressure level, registration and observation counts, automatic settings
+and collection failure status. Missing measurements appear as null.
+Use `doctor` for a live reading between checks.
+
+Set `"pressure_alerts": true` for a local macOS notification below 70 GiB
+and immediate escalation below 40 GiB. Repeats are limited to once every
+six hours until recovery. Delivery depends on macOS notification settings.
+The existing Codex and Claude Code prompt hooks also return a short hint
+about disposable build caches while space is low. The hook runs no build.
+No client prompt, working directory or session ID enters the hint.
